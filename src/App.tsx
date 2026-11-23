@@ -98,6 +98,7 @@ export default function App() {
   const lastMediaSessionPosUpdateRef = useRef<number>(0);
   const lastMediaMetadataKeyRef = useRef<string | null>(null);
   const actionHandlersRegisteredRef = useRef<boolean>(false);
+  const handlersBoundWhilePlayingRef = useRef<boolean>(false);
   const lastCountedSongIdRef = useRef<string | null>(null);
   const castModeRef = useRef<string>('none');
   const isSwitchingTrackRef = useRef<boolean>(false);
@@ -1252,6 +1253,10 @@ export default function App() {
           }
           setIsPlaying(true);
           void recordSongPlay(currentSongRef.current?.id);
+          if (!handlersBoundWhilePlayingRef.current) {
+            handlersBoundWhilePlayingRef.current = true;
+            registerMediaSessionActionHandlers(true);
+          }
           syncMediaSessionMetadata(currentSongRef.current);
           if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = 'playing';
