@@ -710,7 +710,11 @@ apiApp.get('/api/share', async (req: Request, res: Response): Promise<void> => {
     "Beto's Radio - Transmissão musical exclusiva com IA. Desfrute o poder da rádio IA!";
 
   let coverUrl = song?.coverUrl || `${origin}/logo.jpg`;
-  if (coverUrl.startsWith('/')) {
+  if (coverUrl.startsWith('data:')) {
+    coverUrl = trackId
+      ? `${origin}/api/share-cover?track=${encodeURIComponent(trackId)}`
+      : `${origin}/logo.jpg`;
+  } else if (coverUrl.startsWith('/')) {
     coverUrl = `${origin}${coverUrl}`;
   }
 
@@ -762,7 +766,21 @@ apiApp.get('/api/share-cover', async (req: Request, res: Response): Promise<void
   const song = await resolveSongByIdForShare(trackId);
 
   let coverUrl = song?.coverUrl || `${origin}/logo.jpg`;
-  if (coverUrl.startsWith('/')) {
+  if (coverUrl.startsWith('data:')) {
+    const match = coverUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (match) {
+      try {
+        res.setHeader('Content-Type', match[1]);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.status(200).send(Buffer.from(match[2], 'base64'));
+        return;
+      } catch {
+        coverUrl = `${origin}/logo.jpg`;
+      }
+    } else {
+      coverUrl = `${origin}/logo.jpg`;
+    }
+  } else if (coverUrl.startsWith('/')) {
     coverUrl = `${origin}${coverUrl}`;
   }
 

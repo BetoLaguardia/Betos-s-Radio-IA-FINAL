@@ -34,6 +34,7 @@ export function probeAudioDuration(audioUrl: string, timeoutMs = 12000): Promise
 
     const audio = new Audio();
     audio.preload = 'metadata';
+    audio.muted = true;
 
     let settled = false;
     let timer: number | undefined;

@@ -79,6 +79,15 @@ export default function App() {
     loadCachedDurations()
   );
 
+  const songsRef = useRef<Song[]>(songs);
+  songsRef.current = songs;
+  const currentSongIndexRef = useRef<number | null>(currentSongIndex);
+  currentSongIndexRef.current = currentSongIndex;
+  const isShuffleRef = useRef<boolean>(isShuffle);
+  isShuffleRef.current = isShuffle;
+  const isRepeatRef = useRef<boolean>(isRepeat);
+  isRepeatRef.current = isRepeat;
+
   const currentSong = currentSongIndex !== null ? songs[currentSongIndex] || null : null;
   currentSongIdRef.current = currentSong?.id ?? null;
 
@@ -89,6 +98,10 @@ export default function App() {
   const lastMediaSessionPosUpdateRef = useRef<number>(0);
   const lastCountedSongIdRef = useRef<string | null>(null);
   const castModeRef = useRef<string>('none');
+  const isSwitchingTrackRef = useRef<boolean>(false);
+  const desiredPlayingRef = useRef<boolean>(false);
+  const consecutiveErrorsRef = useRef<number>(0);
+  const cachedShareCoverRef = useRef<{ songId: string; file: File } | null>(null);
   const handlePlayPauseRef = useRef<() => void>(() => {});
   const handleNextRef = useRef<() => void>(() => {});
   const handlePrevRef = useRef<() => void>(() => {});
@@ -286,7 +299,7 @@ export default function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, [isPlaying, currentSong?.id]);
 
-  // Handle Audio source and events
+  // Handle initial/deep-link Audio source setup without overriding synchronous click/ended playback
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -296,14 +309,28 @@ export default function App() {
       if (audio.getAttribute('data-loaded-url') !== currentSong.audioUrl) {
         audio.setAttribute('data-loaded-url', currentSong.audioUrl);
         audio.src = currentSong.audioUrl;
-        audio.load();
-      }
-      setCurrentTime(0);
-      setDuration(resolvedDurations[currentSong.audioUrl] ?? currentSong.duration ?? 0);
-      if (isPlaying && castModeRef.current !== 'chromecast') {
-        audio.play().catch((err) => console.log('Audio autoplay prevented:', err));
+        setCurrentTime(0);
+        setDuration(resolvedDurations[currentSong.audioUrl] ?? currentSong.duration ?? 0);
+        if (desiredPlayingRef.current && castModeRef.current !== 'chromecast') {
+          isSwitchingTrackRef.current = true;
+          audio
+            .play()
+            .then(() => {
+              isSwitchingTrackRef.current = false;
+              setIsPlaying(true);
+            })
+            .catch((err) => {
+              isSwitchingTrackRef.current = false;
+              if (err?.name === 'AbortError') return;
+              console.log('Audio autoplay prevented:', err);
+              desiredPlayingRef.current = false;
+              setIsPlaying(false);
+            });
+        }
       }
     } else {
+      desiredPlayingRef.current = false;
+      isSwitchingTrackRef.current = false;
       syncMediaSessionMetadata(null);
       audio.pause();
       audio.removeAttribute('data-loaded-url');
@@ -361,12 +388,16 @@ export default function App() {
 
     const buildMetadata = (coverSrc: string) => {
       const artworkType = inferImageMimeType(coverSrc);
-      const sizes = ['96x96', '128x128', '192x192', '256x256', '384x384', '512x512'];
-      const artwork: MediaImage[] = sizes.map((size) => ({
-        src: coverSrc,
-        sizes: size,
-        ...(artworkType ? { type: artworkType } : {}),
-      }));
+      const proxyCover = `${window.location.origin}/api/share-cover?track=${encodeURIComponent(song.id)}`;
+      const stationLogo = `${window.location.origin}/logo.jpg`;
+
+      const artwork: MediaImage[] = [
+        { src: coverSrc, sizes: '512x512', ...(artworkType ? { type: artworkType } : {}) },
+        { src: coverSrc, sizes: '256x256', ...(artworkType ? { type: artworkType } : {}) },
+        { src: proxyCover, sizes: '192x192', type: 'image/jpeg' },
+        { src: proxyCover, sizes: '128x128', type: 'image/jpeg' },
+        { src: stationLogo, sizes: '96x96', type: 'image/jpeg' },
+      ];
 
       ms.metadata = new MediaMetadata({
         title: song.title || "Beto's Radio",
@@ -376,11 +407,14 @@ export default function App() {
       });
     };
 
-    const primaryCover = getAbsoluteArtworkUrl(song.coverUrl || '/logo.jpg');
-    buildMetadata(primaryCover);
+    const resolvedUrl = song.coverUrl?.startsWith('data:')
+      ? `${window.location.origin}/api/share-cover?track=${encodeURIComponent(song.id)}`
+      : getAbsoluteArtworkUrl(song.coverUrl || '/logo.jpg');
+
+    buildMetadata(resolvedUrl);
 
     // If external cover fails to load/decode, automatically swap lock-screen artwork to same-origin proxy or station logo
-    if (typeof Image !== 'undefined' && primaryCover !== `${window.location.origin}/logo.jpg`) {
+    if (typeof Image !== 'undefined' && resolvedUrl !== `${window.location.origin}/logo.jpg`) {
       const probe = new Image();
       probe.onerror = () => {
         if (currentSongIdRef.current !== song.id) return;
@@ -394,7 +428,7 @@ export default function App() {
         };
         proxyProbe.src = proxyCover;
       };
-      probe.src = primaryCover;
+      probe.src = resolvedUrl;
     }
   };
 
@@ -499,11 +533,81 @@ export default function App() {
   });
   castModeRef.current = cast.castMode;
 
+  const startPlaybackAtIndex = (idx: number) => {
+    const list = songsRef.current;
+    if (idx < 0 || idx >= list.length) return;
+    const targetSong = list[idx];
+    if (!targetSong?.audioUrl) return;
+
+    if (idx === currentSongIndexRef.current) {
+      lastCountedSongIdRef.current = null;
+    }
+
+    currentSongIndexRef.current = idx;
+    currentSongRef.current = targetSong;
+    currentSongIdRef.current = targetSong.id;
+    setCurrentSongIndex(idx);
+    setCurrentTime(0);
+    setDuration(resolvedDurations[targetSong.audioUrl] ?? targetSong.duration ?? 0);
+
+    syncMediaSessionMetadata(targetSong);
+
+    if (castModeRef.current === 'chromecast') {
+      desiredPlayingRef.current = true;
+      setIsPlaying(true);
+      cast.castSelectSong(targetSong);
+      return;
+    }
+
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    isSwitchingTrackRef.current = true;
+    desiredPlayingRef.current = true;
+    setIsPlaying(true);
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'playing';
+    }
+
+    if (audio.getAttribute('data-loaded-url') !== targetSong.audioUrl) {
+      audio.setAttribute('data-loaded-url', targetSong.audioUrl);
+      audio.src = targetSong.audioUrl;
+    } else {
+      audio.currentTime = 0;
+    }
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise
+        .then(() => {
+          isSwitchingTrackRef.current = false;
+          consecutiveErrorsRef.current = 0;
+          setIsPlaying(true);
+          syncMediaSessionMetadata(targetSong);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+        })
+        .catch((err) => {
+          isSwitchingTrackRef.current = false;
+          if (err?.name === 'AbortError') return;
+          console.warn('Audio playback blocked/failed:', err);
+          desiredPlayingRef.current = false;
+          setIsPlaying(false);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'paused';
+          }
+        });
+    } else {
+      isSwitchingTrackRef.current = false;
+    }
+  };
+
   const handlePlayPause = () => {
     if (cast.castMode === 'chromecast') {
-      if (!currentSong && songs.length > 0) {
-        setCurrentSongIndex(0);
-        setIsPlaying(true);
+      if (!currentSongRef.current && songsRef.current.length > 0) {
+        startPlaybackAtIndex(0);
         return;
       }
       if (cast.castPlayPause()) return;
@@ -512,50 +616,71 @@ export default function App() {
     const audio = audioRef.current;
     if (!audio) return;
 
-    if (!currentSong) {
-      if (songs.length > 0) {
-        setCurrentSongIndex(0);
-        setIsPlaying(true);
+    if (!currentSongRef.current) {
+      if (songsRef.current.length > 0) {
+        startPlaybackAtIndex(0);
       }
       return;
     }
 
-    if (isPlaying) {
+    if (!audio.paused) {
+      desiredPlayingRef.current = false;
+      isSwitchingTrackRef.current = false;
       audio.pause();
       setIsPlaying(false);
     } else {
+      desiredPlayingRef.current = true;
+      if (audio.getAttribute('data-loaded-url') !== currentSongRef.current.audioUrl) {
+        audio.setAttribute('data-loaded-url', currentSongRef.current.audioUrl);
+        audio.src = currentSongRef.current.audioUrl;
+      }
+      syncMediaSessionMetadata(currentSongRef.current);
+      setIsPlaying(true);
       audio
         .play()
-        .then(() => setIsPlaying(true))
-        .catch((err) => console.log('Playback error:', err));
+        .then(() => {
+          consecutiveErrorsRef.current = 0;
+          setIsPlaying(true);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+        })
+        .catch((err) => {
+          if (err?.name === 'AbortError') return;
+          console.warn('Playback error:', err);
+          desiredPlayingRef.current = false;
+          setIsPlaying(false);
+        });
     }
   };
 
   const handleNext = () => {
-    if (songs.length === 0) return;
-    if (currentSongIndex === null) {
-      const startIdx = isShuffle ? Math.floor(Math.random() * songs.length) : 0;
-      setCurrentSongIndex(startIdx);
-      setIsPlaying(true);
+    const list = songsRef.current;
+    if (list.length === 0) return;
+    const curIdx = currentSongIndexRef.current;
+    if (curIdx === null) {
+      const startIdx = isShuffleRef.current ? Math.floor(Math.random() * list.length) : 0;
+      startPlaybackAtIndex(startIdx);
       return;
     }
-    if (isShuffle) {
-      const randomIdx = Math.floor(Math.random() * songs.length);
-      if (randomIdx === currentSongIndex) lastCountedSongIdRef.current = null;
-      setCurrentSongIndex(randomIdx);
+    let nextIdx: number;
+    if (isShuffleRef.current && list.length > 1) {
+      do {
+        nextIdx = Math.floor(Math.random() * list.length);
+      } while (nextIdx === curIdx);
     } else {
-      const nextIdx = (currentSongIndex + 1) % songs.length;
-      if (nextIdx === currentSongIndex) lastCountedSongIdRef.current = null;
-      setCurrentSongIndex(nextIdx);
+      nextIdx = (curIdx + 1) % list.length;
     }
-    setIsPlaying(true);
+    if (nextIdx === curIdx) lastCountedSongIdRef.current = null;
+    startPlaybackAtIndex(nextIdx);
   };
 
   const handlePrev = () => {
-    if (songs.length === 0) return;
-    if (currentSongIndex === null) {
-      setCurrentSongIndex(0);
-      setIsPlaying(true);
+    const list = songsRef.current;
+    if (list.length === 0) return;
+    const curIdx = currentSongIndexRef.current;
+    if (curIdx === null) {
+      startPlaybackAtIndex(0);
       return;
     }
     if (cast.castMode === 'chromecast') {
@@ -563,36 +688,49 @@ export default function App() {
         cast.castSeek(0);
         return;
       }
-      setCurrentSongIndex((prev) => (((prev ?? 0) - 1 + songs.length) % songs.length));
-      setIsPlaying(true);
+      const prevIdx = (curIdx - 1 + list.length) % list.length;
+      startPlaybackAtIndex(prevIdx);
       return;
     }
 
     const actualTime = audioRef.current ? audioRef.current.currentTime : currentTime;
-    if (actualTime > 3) {
-      if (audioRef.current) audioRef.current.currentTime = 0;
+    if (actualTime > 3 && audioRef.current) {
+      audioRef.current.currentTime = 0;
       setCurrentTime(0);
       updateMediaSessionPosition(0, durationRef.current);
+      if (audioRef.current.paused) {
+        audioRef.current.play().catch(() => {});
+      }
       return;
     }
-    setCurrentSongIndex((prev) => (((prev ?? 0) - 1 + songs.length) % songs.length));
-    setIsPlaying(true);
+    const prevIdx = (curIdx - 1 + list.length) % list.length;
+    startPlaybackAtIndex(prevIdx);
   };
 
   const handleSongEnded = () => {
     lastCountedSongIdRef.current = null;
-    if (isRepeat) {
-      if (audioRef.current) {
-        audioRef.current.currentTime = 0;
-        audioRef.current.play();
-      }
+    if (isRepeatRef.current && audioRef.current && currentSongRef.current?.audioUrl) {
+      isSwitchingTrackRef.current = true;
+      desiredPlayingRef.current = true;
+      audioRef.current.currentTime = 0;
+      setCurrentTime(0);
+      setIsPlaying(true);
+      audioRef.current
+        .play()
+        .then(() => {
+          isSwitchingTrackRef.current = false;
+          setIsPlaying(true);
+        })
+        .catch(() => {
+          isSwitchingTrackRef.current = false;
+        });
     } else {
       handleNext();
     }
   };
 
   const handleSeek = (time: number) => {
-    if (!currentSong) return;
+    if (!currentSongRef.current) return;
     if (cast.castMode === 'chromecast' && cast.castSeek(time)) {
       return;
     }
@@ -650,26 +788,33 @@ export default function App() {
       [
         'play',
         () => {
+          if (castModeRef.current === 'chromecast') {
+            handlePlayPauseRef.current();
+            return;
+          }
           const audio = audioRef.current;
-          if (!currentSongRef.current) {
+          if (!currentSongRef.current || !audio || audio.paused) {
             handlePlayPauseRef.current();
             return;
           }
           syncMediaSessionMetadata(currentSongRef.current);
-          if (audio) {
-            audio
-              .play()
-              .then(() => setIsPlaying(true))
-              .catch((err) => console.log('MediaSession play error:', err));
-          }
+          setIsPlaying(true);
+          ms.playbackState = 'playing';
         },
       ],
       [
         'pause',
         () => {
+          if (castModeRef.current === 'chromecast') {
+            handlePlayPauseRef.current();
+            return;
+          }
+          desiredPlayingRef.current = false;
+          isSwitchingTrackRef.current = false;
           const audio = audioRef.current;
-          if (audio) audio.pause();
+          if (audio && !audio.paused) audio.pause();
           setIsPlaying(false);
+          ms.playbackState = currentSongRef.current ? 'paused' : 'none';
         },
       ],
       ['previoustrack', () => handlePrevRef.current()],
@@ -722,16 +867,9 @@ export default function App() {
   }, []);
 
   const handleSelectSong = (song: Song) => {
-    const idx = songs.findIndex((s) => s.id === song.id);
+    const idx = songsRef.current.findIndex((s) => s.id === song.id);
     if (idx !== -1) {
-      if (idx === currentSongIndex) {
-        lastCountedSongIdRef.current = null;
-      }
-      setCurrentSongIndex(idx);
-      setIsPlaying(true);
-      if (cast.castMode === 'chromecast') {
-        cast.castSelectSong(song);
-      }
+      startPlaybackAtIndex(idx);
     }
   };
 
@@ -758,14 +896,15 @@ export default function App() {
   };
 
   const handleSongAdded = (newSong: Song, playNow: boolean) => {
+    const nextList = [newSong, ...songsRef.current];
     sessionOrderRef.current = [
       newSong.id,
       ...sessionOrderRef.current.filter((id) => id !== newSong.id),
     ];
-    setSongs((prev) => [newSong, ...prev]);
+    songsRef.current = nextList;
+    setSongs(nextList);
     if (playNow) {
-      setCurrentSongIndex(0);
-      setIsPlaying(true);
+      startPlaybackAtIndex(0);
     }
   };
 
@@ -809,6 +948,67 @@ export default function App() {
     }
   };
 
+  // Pre-cache active song's album cover File in background so navigator.share never awaits fetch inside click gesture
+  useEffect(() => {
+    const song = currentSong;
+    if (!song?.id) {
+      cachedShareCoverRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/share-cover?track=${encodeURIComponent(song.id)}`)
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (cancelled || !blob || blob.size === 0) return;
+        const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+        const safeSlug =
+          (song.title || 'capa')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 40) || 'musica';
+        cachedShareCoverRef.current = {
+          songId: song.id,
+          file: new File([blob], `${safeSlug}.${ext}`, { type: mime }),
+        };
+      })
+      .catch(() => {
+        // ignore background cover prefetch error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSong?.id]);
+
+  const copyShareTextFallback = async (textToCopy: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(textToCopy);
+        return true;
+      }
+    } catch {
+      // fall through to execCommand fallback
+    }
+
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = textToCopy;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
   const handleShareSong = async (song: Song) => {
     const shareUrl = `${window.location.origin}/api/share?track=${encodeURIComponent(song.id)}`;
     const shareTitle = "Beto's Radio - Rádio com poder IA";
@@ -820,71 +1020,41 @@ export default function App() {
       setTimeout(() => setSharedSongId((prev) => (prev === song.id ? null : prev)), 2200);
     };
 
-    try {
-      if (navigator.share) {
-        // Try attaching the song's album cover image file for native mobile share sheets
-        let coverFile: File | null = null;
-        if (typeof navigator.canShare === 'function') {
-          try {
-            const controller = new AbortController();
-            const timeoutId = window.setTimeout(() => controller.abort(), 2500);
-            const coverRes = await fetch(`/api/share-cover?track=${encodeURIComponent(song.id)}`, {
-              signal: controller.signal,
-            });
-            window.clearTimeout(timeoutId);
-            if (coverRes.ok) {
-              const blob = await coverRes.blob();
-              const mime = blob.type || 'image/jpeg';
-              const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-              const safeSlug = (song.title || 'capa')
-                .toLowerCase()
-                .replace(/[^a-z0-9]+/g, '-')
-                .replace(/^-+|-+$/g, '')
-                .slice(0, 40) || 'musica';
-              const candidate = new File([blob], `${safeSlug}.${ext}`, { type: mime });
-              if (navigator.canShare({ files: [candidate] })) {
-                coverFile = candidate;
-              }
-            }
-          } catch {
-            // Fall back to sharing link with OpenGraph cover image
-          }
-        }
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const preCachedFile =
+        cachedShareCoverRef.current?.songId === song.id ? cachedShareCoverRef.current.file : null;
+      const canAttachFile =
+        Boolean(preCachedFile) &&
+        typeof navigator.canShare === 'function' &&
+        navigator.canShare({ files: [preCachedFile!] });
 
-        if (coverFile) {
-          try {
-            await navigator.share({
-              title: shareTitle,
-              text: shareText,
-              url: shareUrl,
-              files: [coverFile],
-            });
-            markShared();
-            return;
-          } catch (fileShareErr: any) {
-            if (fileShareErr?.name === 'AbortError') return;
-            // Some share targets reject combined files+url; retry cleanly with url + OG cover preview
-          }
+      try {
+        if (canAttachFile && preCachedFile) {
+          await navigator.share({
+            title: shareTitle,
+            text: `${shareText}\n${shareUrl}`,
+            url: shareUrl,
+            files: [preCachedFile],
+          });
+        } else {
+          // Call navigator.share synchronously (no network fetch before it) so user gesture is never lost on Android/iOS
+          await navigator.share({
+            title: shareTitle,
+            text: shareText,
+            url: shareUrl,
+          });
         }
-
-        await navigator.share({
-          title: shareTitle,
-          text: shareText,
-          url: shareUrl,
-        });
         markShared();
         return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        // If sharing with attached file was rejected by a specific target, fall back cleanly to clipboard copy
       }
-    } catch (err: any) {
-      // If user cancels native share sheet, do not show error
-      if (err?.name === 'AbortError') return;
     }
 
-    try {
-      await navigator.clipboard.writeText(`${shareText}\n${shareUrl}`);
+    const copied = await copyShareTextFallback(`${shareText}\n${shareUrl}`);
+    if (copied) {
       markShared();
-    } catch (err) {
-      console.error('Clipboard copy failed:', err);
     }
   };
 
@@ -932,6 +1102,23 @@ export default function App() {
         onEnded={handleSongEnded}
         onPlay={() => {
           setIsPlaying(true);
+          syncMediaSessionMetadata(currentSongRef.current);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+          if (audioRef.current) {
+            const d =
+              audioRef.current.duration && Number.isFinite(audioRef.current.duration)
+                ? audioRef.current.duration
+                : durationRef.current;
+            updateMediaSessionPosition(audioRef.current.currentTime || 0, d);
+          }
+        }}
+        onPlaying={() => {
+          isSwitchingTrackRef.current = false;
+          desiredPlayingRef.current = true;
+          consecutiveErrorsRef.current = 0;
+          setIsPlaying(true);
           void recordSongPlay(currentSongRef.current?.id);
           syncMediaSessionMetadata(currentSongRef.current);
           if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -946,9 +1133,22 @@ export default function App() {
           }
         }}
         onPause={() => {
+          // Ignore transient pause events emitted while replacing audio.src or when track ends naturally
+          if (isSwitchingTrackRef.current || audioRef.current?.ended) return;
+          desiredPlayingRef.current = false;
           setIsPlaying(false);
           if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = currentSongRef.current ? 'paused' : 'none';
+          }
+        }}
+        onError={() => {
+          isSwitchingTrackRef.current = false;
+          if (desiredPlayingRef.current && songsRef.current.length > 1 && consecutiveErrorsRef.current < 3) {
+            consecutiveErrorsRef.current += 1;
+            handleNext();
+          } else {
+            desiredPlayingRef.current = false;
+            setIsPlaying(false);
           }
         }}
         preload="auto"

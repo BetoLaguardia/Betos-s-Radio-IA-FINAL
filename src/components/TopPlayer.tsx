@@ -346,7 +346,7 @@ export const TopPlayer: React.FC<TopPlayerProps> = ({
                   {isShared ? (
                     <>
                       <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Link copiado!</span>
+                      <span>Compartilhado!</span>
                     </>
                   ) : (
                     <>
