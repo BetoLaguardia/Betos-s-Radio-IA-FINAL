@@ -96,11 +96,20 @@ export default function App() {
   const durationRef = useRef<number>(duration);
   durationRef.current = duration;
   const lastMediaSessionPosUpdateRef = useRef<number>(0);
+  const lastMediaMetadataKeyRef = useRef<string | null>(null);
+  const actionHandlersRegisteredRef = useRef<boolean>(false);
   const lastCountedSongIdRef = useRef<string | null>(null);
   const castModeRef = useRef<string>('none');
   const isSwitchingTrackRef = useRef<boolean>(false);
   const desiredPlayingRef = useRef<boolean>(false);
   const consecutiveErrorsRef = useRef<number>(0);
+  const playAttemptIdRef = useRef<number>(0);
+  const playbackWatchdogRef = useRef<number | null>(null);
+  const prefetchedNextUrlRef = useRef<string | null>(null);
+  const volumeRef = useRef<number>(volume);
+  volumeRef.current = volume;
+  const isMutedRef = useRef<boolean>(isMuted);
+  isMutedRef.current = isMuted;
   const cachedShareCoverRef = useRef<{ songId: string; file: File } | null>(null);
   const handlePlayPauseRef = useRef<() => void>(() => {});
   const handleNextRef = useRef<() => void>(() => {});
@@ -237,17 +246,18 @@ export default function App() {
     return raw;
   }, [currentSong]);
 
-  // Probe real audio durations in background so every playlist item shows its true length
+  // Probe real audio durations sequentially at low priority so it never starves active song playback
   useEffect(() => {
     if (songs.length === 0) return;
 
+    const cached = loadCachedDurations();
     const urlsToProbe = Array.from(
       new Set(
         songs
           .map((s) => s.audioUrl)
           .filter(
             (url): url is string =>
-              Boolean(url) && !resolvedDurations[url] && !probedUrlsRef.current.has(url)
+              Boolean(url) && !cached[url] && !probedUrlsRef.current.has(url)
           )
       )
     );
@@ -257,8 +267,22 @@ export default function App() {
     let cancelled = false;
     const queue = [...urlsToProbe];
 
-    const worker = async () => {
+    const runSequential = async () => {
+      // Wait briefly so initial page load & immediate user clicks get full network/decoder priority
+      await new Promise((r) => window.setTimeout(r, 2500));
+
       while (!cancelled && queue.length > 0) {
+        // Yield while active track is still buffering/starting
+        while (
+          !cancelled &&
+          desiredPlayingRef.current &&
+          audioRef.current &&
+          (isSwitchingTrackRef.current || audioRef.current.readyState < 3)
+        ) {
+          await new Promise((r) => window.setTimeout(r, 500));
+        }
+        if (cancelled) break;
+
         const url = queue.shift();
         if (!url) break;
         probedUrlsRef.current.add(url);
@@ -270,18 +294,17 @@ export default function App() {
         setSongs((prev) =>
           prev.map((s) => (s.audioUrl === url ? { ...s, duration: measured } : s))
         );
+
+        await new Promise((r) => window.setTimeout(r, 250));
       }
     };
 
-    const concurrency = Math.min(3, queue.length);
-    for (let i = 0; i < concurrency; i++) {
-      void worker();
-    }
+    void runSequential();
 
     return () => {
       cancelled = true;
     };
-  }, [songs, resolvedDurations]);
+  }, [songs.length]);
 
   // Smooth frame-accurate time tracking while playing for teleprompter & countdown
   useEffect(() => {
@@ -309,23 +332,12 @@ export default function App() {
       if (audio.getAttribute('data-loaded-url') !== currentSong.audioUrl) {
         audio.setAttribute('data-loaded-url', currentSong.audioUrl);
         audio.src = currentSong.audioUrl;
+        audio.load();
         setCurrentTime(0);
         setDuration(resolvedDurations[currentSong.audioUrl] ?? currentSong.duration ?? 0);
         if (desiredPlayingRef.current && castModeRef.current !== 'chromecast') {
           isSwitchingTrackRef.current = true;
-          audio
-            .play()
-            .then(() => {
-              isSwitchingTrackRef.current = false;
-              setIsPlaying(true);
-            })
-            .catch((err) => {
-              isSwitchingTrackRef.current = false;
-              if (err?.name === 'AbortError') return;
-              console.log('Audio autoplay prevented:', err);
-              desiredPlayingRef.current = false;
-              setIsPlaying(false);
-            });
+          attemptAudioPlay(audio);
         }
       }
     } else {
@@ -345,8 +357,83 @@ export default function App() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    audio.muted = isMuted;
     audio.volume = isMuted ? 0 : volume;
   }, [volume, isMuted]);
+
+  const registerMediaSessionActionHandlers = (force = false) => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (actionHandlersRegisteredRef.current && !force) return;
+    const ms = navigator.mediaSession;
+
+    const clearActions: MediaSessionAction[] = ['seekbackward', 'seekforward', 'stop'];
+    for (const act of clearActions) {
+      try {
+        ms.setActionHandler(act, null);
+      } catch {
+        // ignore
+      }
+    }
+
+    const activeActions: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      [
+        'play',
+        () => {
+          if (castModeRef.current === 'chromecast') {
+            handlePlayPauseRef.current();
+            return;
+          }
+          const audio = audioRef.current;
+          if (!currentSongRef.current || !audio || audio.paused) {
+            handlePlayPauseRef.current();
+            return;
+          }
+          setIsPlaying(true);
+          ms.playbackState = 'playing';
+        },
+      ],
+      [
+        'pause',
+        () => {
+          if (castModeRef.current === 'chromecast') {
+            handlePlayPauseRef.current();
+            return;
+          }
+          desiredPlayingRef.current = false;
+          isSwitchingTrackRef.current = false;
+          const audio = audioRef.current;
+          if (audio && !audio.paused) audio.pause();
+          setIsPlaying(false);
+          ms.playbackState = currentSongRef.current ? 'paused' : 'none';
+        },
+      ],
+      ['previoustrack', () => handlePrevRef.current()],
+      ['nexttrack', () => handleNextRef.current()],
+      [
+        'seekto',
+        (details) => {
+          if (typeof details.seekTime !== 'number') return;
+          const audio = audioRef.current as any;
+          if (details.fastSeek && audio && typeof audio.fastSeek === 'function') {
+            audio.fastSeek(details.seekTime);
+            setCurrentTime(details.seekTime);
+            updateMediaSessionPosition(details.seekTime, durationRef.current);
+          } else {
+            handleSeekRef.current(details.seekTime);
+          }
+        },
+      ],
+    ];
+
+    for (const [action, handler] of activeActions) {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported actions
+      }
+    }
+    actionHandlersRegisteredRef.current = true;
+  };
 
   const syncMediaSessionMetadata = (song: Song | null) => {
     if (typeof document !== 'undefined') {
@@ -381,8 +468,20 @@ export default function App() {
 
     const ms = navigator.mediaSession;
     if (!song) {
+      lastMediaMetadataKeyRef.current = null;
       ms.metadata = null;
       ms.playbackState = 'none';
+      return;
+    }
+
+    registerMediaSessionActionHandlers();
+
+    const resolvedUrl = song.coverUrl?.startsWith('data:')
+      ? `${window.location.origin}/api/share-cover?track=${encodeURIComponent(song.id)}`
+      : getAbsoluteArtworkUrl(song.coverUrl || '/logo.jpg');
+
+    const metadataKey = `${song.id}|${song.title || ''}|${song.artist || ''}|${song.album || ''}|${resolvedUrl}`;
+    if (lastMediaMetadataKeyRef.current === metadataKey && ms.metadata) {
       return;
     }
 
@@ -394,8 +493,7 @@ export default function App() {
       const artwork: MediaImage[] = [
         { src: coverSrc, sizes: '512x512', ...(artworkType ? { type: artworkType } : {}) },
         { src: coverSrc, sizes: '256x256', ...(artworkType ? { type: artworkType } : {}) },
-        { src: proxyCover, sizes: '192x192', type: 'image/jpeg' },
-        { src: proxyCover, sizes: '128x128', type: 'image/jpeg' },
+        { src: proxyCover, sizes: '192x192' },
         { src: stationLogo, sizes: '96x96', type: 'image/jpeg' },
       ];
 
@@ -405,11 +503,8 @@ export default function App() {
         album: song.album || "Beto's Radio • 104.2 FM",
         artwork,
       });
+      lastMediaMetadataKeyRef.current = metadataKey;
     };
-
-    const resolvedUrl = song.coverUrl?.startsWith('data:')
-      ? `${window.location.origin}/api/share-cover?track=${encodeURIComponent(song.id)}`
-      : getAbsoluteArtworkUrl(song.coverUrl || '/logo.jpg');
 
     buildMetadata(resolvedUrl);
 
@@ -436,12 +531,21 @@ export default function App() {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     if (typeof ms.setPositionState !== 'function') return;
-    if (!dur || !Number.isFinite(dur) || Number.isNaN(dur) || dur <= 0) return;
+    const audioDur =
+      audioRef.current && Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0
+        ? audioRef.current.duration
+        : null;
+    const trackFallbackDur =
+      currentSongRef.current?.duration && Number.isFinite(currentSongRef.current.duration) && currentSongRef.current.duration > 0
+        ? currentSongRef.current.duration
+        : dur;
+    const realAudioDur = audioDur ?? trackFallbackDur;
+    if (!realAudioDur || !Number.isFinite(realAudioDur) || Number.isNaN(realAudioDur) || realAudioDur <= 0) return;
     try {
       ms.setPositionState({
-        duration: dur,
-        playbackRate: 1,
-        position: Math.min(Math.max(0, Number.isFinite(pos) ? pos : 0), dur),
+        duration: realAudioDur,
+        playbackRate: audioRef.current?.paused ? 0 : audioRef.current?.playbackRate || 1,
+        position: Math.min(Math.max(0, Number.isFinite(pos) ? pos : 0), realAudioDur),
       });
     } catch {
       // Ignore transient invalid position values on some browsers
@@ -473,14 +577,35 @@ export default function App() {
   // Audio Event Handlers
   const handleTimeUpdate = () => {
     if (audioRef.current) {
-      const t = audioRef.current.currentTime;
+      const audio = audioRef.current;
+      if (audio.ended && desiredPlayingRef.current && !isSwitchingTrackRef.current) {
+        handleSongEnded();
+        return;
+      }
+
+      const t = audio.currentTime;
       setCurrentTime(t);
+
+      // Warm up next track in background once current track is stably playing
+      if (t > 4 && audio.readyState >= 3 && songsRef.current.length > 1 && currentSongIndexRef.current !== null) {
+        const nextIdx = (currentSongIndexRef.current + 1) % songsRef.current.length;
+        const nextUrl = songsRef.current[nextIdx]?.audioUrl;
+        if (nextUrl && prefetchedNextUrlRef.current !== nextUrl) {
+          prefetchedNextUrlRef.current = nextUrl;
+          fetch(nextUrl, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-262143' },
+            mode: 'cors',
+          }).catch(() => {});
+        }
+      }
+
       const now = Date.now();
       if (now - lastMediaSessionPosUpdateRef.current >= 1000) {
         lastMediaSessionPosUpdateRef.current = now;
         const d =
-          audioRef.current.duration && Number.isFinite(audioRef.current.duration)
-            ? audioRef.current.duration
+          audio.duration && Number.isFinite(audio.duration)
+            ? audio.duration
             : durationRef.current;
         updateMediaSessionPosition(t, d);
       }
@@ -533,6 +658,100 @@ export default function App() {
   });
   castModeRef.current = cast.castMode;
 
+  const ensureAudioOutputSettings = (audio: HTMLAudioElement) => {
+    audio.muted = isMutedRef.current;
+    audio.volume = isMutedRef.current ? 0 : volumeRef.current;
+  };
+
+  const clearPlaybackWatchdog = () => {
+    if (playbackWatchdogRef.current !== null) {
+      window.clearTimeout(playbackWatchdogRef.current);
+      playbackWatchdogRef.current = null;
+    }
+  };
+
+  const attemptAudioPlay = (audio: HTMLAudioElement) => {
+    clearPlaybackWatchdog();
+    ensureAudioOutputSettings(audio);
+    const attemptId = ++playAttemptIdRef.current;
+
+    playbackWatchdogRef.current = window.setTimeout(() => {
+      if (attemptId !== playAttemptIdRef.current) return;
+      if (!desiredPlayingRef.current || castModeRef.current === 'chromecast') return;
+      if (audio.paused && !audio.error) {
+        ensureAudioOutputSettings(audio);
+        audio.play().catch(() => {});
+      }
+    }, 900);
+
+    try {
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (attemptId !== playAttemptIdRef.current) return;
+            clearPlaybackWatchdog();
+            isSwitchingTrackRef.current = false;
+            consecutiveErrorsRef.current = 0;
+            ensureAudioOutputSettings(audio);
+            setIsPlaying(true);
+            if (currentSongRef.current) {
+              syncMediaSessionMetadata(currentSongRef.current);
+            }
+            if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+              navigator.mediaSession.playbackState = 'playing';
+            }
+          })
+          .catch((err) => {
+            if (attemptId !== playAttemptIdRef.current) return;
+            clearPlaybackWatchdog();
+            isSwitchingTrackRef.current = false;
+
+            if (err?.name === 'AbortError') {
+              // Transient abort while swapping src/buffering: keep desiredPlayingRef=true so onCanPlay/watchdog resumes
+              if (desiredPlayingRef.current && audio.readyState >= 2 && audio.paused) {
+                window.setTimeout(() => {
+                  if (attemptId === playAttemptIdRef.current && desiredPlayingRef.current && audio.paused) {
+                    attemptAudioPlay(audio);
+                  }
+                }, 200);
+              }
+              return;
+            }
+
+            if (err?.name === 'NotAllowedError') {
+              console.warn('Audio autoplay prevented:', err);
+              desiredPlayingRef.current = false;
+              setIsPlaying(false);
+              if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                navigator.mediaSession.playbackState = currentSongRef.current ? 'paused' : 'none';
+              }
+              return;
+            }
+
+            console.warn('Audio playback error:', err);
+            if (desiredPlayingRef.current && songsRef.current.length > 1 && consecutiveErrorsRef.current < 3) {
+              consecutiveErrorsRef.current += 1;
+              handleNextRef.current();
+            } else {
+              desiredPlayingRef.current = false;
+              setIsPlaying(false);
+              if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                navigator.mediaSession.playbackState = 'paused';
+              }
+            }
+          });
+      } else {
+        clearPlaybackWatchdog();
+        isSwitchingTrackRef.current = false;
+      }
+    } catch (err) {
+      clearPlaybackWatchdog();
+      isSwitchingTrackRef.current = false;
+      console.warn('Audio play() threw synchronously:', err);
+    }
+  };
+
   const startPlaybackAtIndex = (idx: number) => {
     const list = songsRef.current;
     if (idx < 0 || idx >= list.length) return;
@@ -565,6 +784,7 @@ export default function App() {
     isSwitchingTrackRef.current = true;
     desiredPlayingRef.current = true;
     setIsPlaying(true);
+    ensureAudioOutputSettings(audio);
 
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
@@ -573,35 +793,12 @@ export default function App() {
     if (audio.getAttribute('data-loaded-url') !== targetSong.audioUrl) {
       audio.setAttribute('data-loaded-url', targetSong.audioUrl);
       audio.src = targetSong.audioUrl;
+      audio.load();
     } else {
       audio.currentTime = 0;
     }
 
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.then === 'function') {
-      playPromise
-        .then(() => {
-          isSwitchingTrackRef.current = false;
-          consecutiveErrorsRef.current = 0;
-          setIsPlaying(true);
-          syncMediaSessionMetadata(targetSong);
-          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
-          }
-        })
-        .catch((err) => {
-          isSwitchingTrackRef.current = false;
-          if (err?.name === 'AbortError') return;
-          console.warn('Audio playback blocked/failed:', err);
-          desiredPlayingRef.current = false;
-          setIsPlaying(false);
-          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'paused';
-          }
-        });
-    } else {
-      isSwitchingTrackRef.current = false;
-    }
+    attemptAudioPlay(audio);
   };
 
   const handlePlayPause = () => {
@@ -624,33 +821,24 @@ export default function App() {
     }
 
     if (!audio.paused) {
+      clearPlaybackWatchdog();
+      playAttemptIdRef.current += 1;
       desiredPlayingRef.current = false;
       isSwitchingTrackRef.current = false;
       audio.pause();
       setIsPlaying(false);
     } else {
       desiredPlayingRef.current = true;
+      ensureAudioOutputSettings(audio);
       if (audio.getAttribute('data-loaded-url') !== currentSongRef.current.audioUrl) {
+        isSwitchingTrackRef.current = true;
         audio.setAttribute('data-loaded-url', currentSongRef.current.audioUrl);
         audio.src = currentSongRef.current.audioUrl;
+        audio.load();
       }
       syncMediaSessionMetadata(currentSongRef.current);
       setIsPlaying(true);
-      audio
-        .play()
-        .then(() => {
-          consecutiveErrorsRef.current = 0;
-          setIsPlaying(true);
-          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
-          }
-        })
-        .catch((err) => {
-          if (err?.name === 'AbortError') return;
-          console.warn('Playback error:', err);
-          desiredPlayingRef.current = false;
-          setIsPlaying(false);
-        });
+      attemptAudioPlay(audio);
     }
   };
 
@@ -699,7 +887,7 @@ export default function App() {
       setCurrentTime(0);
       updateMediaSessionPosition(0, durationRef.current);
       if (audioRef.current.paused) {
-        audioRef.current.play().catch(() => {});
+        attemptAudioPlay(audioRef.current);
       }
       return;
     }
@@ -715,15 +903,7 @@ export default function App() {
       audioRef.current.currentTime = 0;
       setCurrentTime(0);
       setIsPlaying(true);
-      audioRef.current
-        .play()
-        .then(() => {
-          isSwitchingTrackRef.current = false;
-          setIsPlaying(true);
-        })
-        .catch(() => {
-          isSwitchingTrackRef.current = false;
-        });
+      attemptAudioPlay(audioRef.current);
     } else {
       handleNext();
     }
@@ -780,83 +960,13 @@ export default function App() {
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    registerMediaSessionActionHandlers(true);
     const ms = navigator.mediaSession;
-
-    // Register track-level actions (play/pause/previous/next/seekto/stop) without seekbackward/seekforward
-    // so iOS Safari and Android lock screens prioritize Previous Track and Next Track buttons alongside Pause.
-    const actions: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
-      [
-        'play',
-        () => {
-          if (castModeRef.current === 'chromecast') {
-            handlePlayPauseRef.current();
-            return;
-          }
-          const audio = audioRef.current;
-          if (!currentSongRef.current || !audio || audio.paused) {
-            handlePlayPauseRef.current();
-            return;
-          }
-          syncMediaSessionMetadata(currentSongRef.current);
-          setIsPlaying(true);
-          ms.playbackState = 'playing';
-        },
-      ],
-      [
-        'pause',
-        () => {
-          if (castModeRef.current === 'chromecast') {
-            handlePlayPauseRef.current();
-            return;
-          }
-          desiredPlayingRef.current = false;
-          isSwitchingTrackRef.current = false;
-          const audio = audioRef.current;
-          if (audio && !audio.paused) audio.pause();
-          setIsPlaying(false);
-          ms.playbackState = currentSongRef.current ? 'paused' : 'none';
-        },
-      ],
-      ['previoustrack', () => handlePrevRef.current()],
-      ['nexttrack', () => handleNextRef.current()],
-      [
-        'seekto',
-        (details) => {
-          if (typeof details.seekTime !== 'number') return;
-          const audio = audioRef.current as any;
-          if (details.fastSeek && audio && typeof audio.fastSeek === 'function') {
-            audio.fastSeek(details.seekTime);
-            setCurrentTime(details.seekTime);
-            updateMediaSessionPosition(details.seekTime, durationRef.current);
-          } else {
-            handleSeekRef.current(details.seekTime);
-          }
-        },
-      ],
-      [
-        'stop',
-        () => {
-          const audio = audioRef.current;
-          if (audio) {
-            audio.pause();
-            audio.currentTime = 0;
-          }
-          setCurrentTime(0);
-          setIsPlaying(false);
-        },
-      ],
-    ];
-
-    for (const [action, handler] of actions) {
-      try {
-        ms.setActionHandler(action, handler);
-      } catch {
-        // Ignore unsupported actions
-      }
-    }
+    const actions: MediaSessionAction[] = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
 
     return () => {
-      for (const [action] of actions) {
+      actionHandlersRegisteredRef.current = false;
+      for (const action of actions) {
         try {
           ms.setActionHandler(action, null);
         } catch {
@@ -1099,8 +1209,26 @@ export default function App() {
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onDurationChange={handleDurationChange}
+        onCanPlay={() => {
+          const audio = audioRef.current;
+          if (!audio) return;
+          ensureAudioOutputSettings(audio);
+          if (desiredPlayingRef.current && audio.paused && castModeRef.current !== 'chromecast') {
+            attemptAudioPlay(audio);
+          }
+        }}
+        onStalled={() => {
+          const audio = audioRef.current;
+          if (!audio) return;
+          if (desiredPlayingRef.current && audio.paused && castModeRef.current !== 'chromecast') {
+            attemptAudioPlay(audio);
+          }
+        }}
         onEnded={handleSongEnded}
         onPlay={() => {
+          if (audioRef.current) {
+            ensureAudioOutputSettings(audioRef.current);
+          }
           setIsPlaying(true);
           syncMediaSessionMetadata(currentSongRef.current);
           if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -1115,9 +1243,13 @@ export default function App() {
           }
         }}
         onPlaying={() => {
+          clearPlaybackWatchdog();
           isSwitchingTrackRef.current = false;
           desiredPlayingRef.current = true;
           consecutiveErrorsRef.current = 0;
+          if (audioRef.current) {
+            ensureAudioOutputSettings(audioRef.current);
+          }
           setIsPlaying(true);
           void recordSongPlay(currentSongRef.current?.id);
           syncMediaSessionMetadata(currentSongRef.current);
@@ -1134,7 +1266,14 @@ export default function App() {
         }}
         onPause={() => {
           // Ignore transient pause events emitted while replacing audio.src or when track ends naturally
-          if (isSwitchingTrackRef.current || audioRef.current?.ended) return;
+          if (
+            isSwitchingTrackRef.current ||
+            audioRef.current?.ended ||
+            (desiredPlayingRef.current && audioRef.current && audioRef.current.readyState === 0)
+          ) {
+            return;
+          }
+          clearPlaybackWatchdog();
           desiredPlayingRef.current = false;
           setIsPlaying(false);
           if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -1142,6 +1281,7 @@ export default function App() {
           }
         }}
         onError={() => {
+          clearPlaybackWatchdog();
           isSwitchingTrackRef.current = false;
           if (desiredPlayingRef.current && songsRef.current.length > 1 && consecutiveErrorsRef.current < 3) {
             consecutiveErrorsRef.current += 1;
