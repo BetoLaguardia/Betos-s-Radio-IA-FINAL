@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Music, Play, Trash2, Clock, Sparkles, Filter, Search, Check, Disc, ExternalLink, Heart, Share2, RefreshCw, Edit3, Headphones } from 'lucide-react';
 import { Song } from '../types/song';
 import { useAdmin } from '../context/AdminContext';
+import { isSupabaseStorageUrl } from '../config/audioStorage';
 
 interface PlaylistDrawerProps {
   songs: Song[];
@@ -88,7 +89,7 @@ export const PlaylistDrawer: React.FC<PlaylistDrawerProps> = ({
             <button
               onClick={handleRefresh}
               disabled={refreshing}
-              title="Atualizar lista com o banco de dados"
+              title="Atualizar lista de músicas do servidor"
               className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white/60 hover:text-amber-300 border border-white/10 transition-all disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-amber-400' : ''}`} />
@@ -160,12 +161,27 @@ export const PlaylistDrawer: React.FC<PlaylistDrawerProps> = ({
       {/* Song List */}
       <div className="flex-1 overflow-y-auto space-y-2 pr-1 max-h-[480px]">
         {filteredSongs.length === 0 ? (
-          <div className="text-center py-12 text-white/40 text-xs font-mono-code">
-            Nenhuma música encontrada neste filtro.
+          <div className="text-center py-12 text-white/40 text-xs font-mono-code space-y-3">
+            <p>
+              {songs.length === 0
+                ? 'Nenhuma faixa carregada do servidor no momento.'
+                : 'Nenhuma música encontrada neste filtro.'}
+            </p>
+            {songs.length === 0 && onRefreshSongs && (
+              <button
+                onClick={handleRefresh}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 transition-all inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                Recarregar faixas
+              </button>
+            )}
           </div>
         ) : (
           filteredSongs.map((song) => {
             const isCurrent = currentSong?.id === song.id;
+            const safeCoverUrl =
+              song.coverUrl && !isSupabaseStorageUrl(song.coverUrl) ? song.coverUrl : '/logo.jpg';
             return (
               <div
                 key={song.id}
@@ -180,7 +196,7 @@ export const PlaylistDrawer: React.FC<PlaylistDrawerProps> = ({
                 <div className="flex items-center gap-3 min-w-0 flex-1 mr-2">
                   <div className="relative w-11 h-11 rounded-lg overflow-hidden flex-shrink-0 bg-neutral-900 border border-white/10">
                     <img
-                      src={song.coverUrl}
+                      src={safeCoverUrl}
                       alt={song.title}
                       className={`w-full h-full object-cover transition-transform duration-500 ${
                         isCurrent && isPlaying ? 'scale-105' : 'group-hover:scale-105'

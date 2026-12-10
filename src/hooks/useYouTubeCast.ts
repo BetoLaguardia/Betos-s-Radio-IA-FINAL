@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Song } from '../types/song';
+import { resolvePlayableAudioUrl } from '../config/audioStorage';
 
 export type CastConnectionMode = 'none' | 'chromecast' | 'remote' | 'airplay' | 'sink';
 
@@ -14,6 +15,16 @@ interface UseYouTubeCastOptions {
   onSyncDuration: (duration: number) => void;
   onSongStartedOnCast?: (songId: string) => void;
   onOpenCastModal: () => void;
+}
+
+function toAbsoluteAudioUrl(url?: string): string {
+  const resolved = resolvePlayableAudioUrl(url);
+  if (!resolved) return '';
+  try {
+    return new URL(resolved, window.location.origin).href;
+  } catch {
+    return resolved;
+  }
 }
 
 function toAbsoluteUrl(url?: string): string {
@@ -99,9 +110,9 @@ export function useYouTubeCast({
   const isCastActive = castMode !== 'none';
 
   const buildCastMediaInfo = useCallback((chromeCast: any, song: Song) => {
-    const absAudio = toAbsoluteUrl(song.audioUrl);
+    const absAudio = toAbsoluteAudioUrl(song.audioUrl);
     const absCover = toAbsoluteUrl(song.coverUrl);
-    const mediaInfo = new chromeCast.media.MediaInfo(absAudio, inferAudioMimeType(song.audioUrl));
+    const mediaInfo = new chromeCast.media.MediaInfo(absAudio, inferAudioMimeType(absAudio));
     mediaInfo.streamType = chromeCast.media.StreamType.BUFFERED;
     if (song.duration && Number.isFinite(song.duration) && song.duration > 0) {
       mediaInfo.duration = song.duration;
@@ -305,7 +316,7 @@ export function useYouTubeCast({
           const idx = songsRef.current.findIndex(
             (s) =>
               (songId && s.id === songId) ||
-              (contentId && toAbsoluteUrl(s.audioUrl) === contentId)
+              (contentId && toAbsoluteAudioUrl(s.audioUrl) === contentId)
           );
           if (idx !== -1 && idx !== currentSongIndexRef.current) {
             lastLoadedCastTrackIdRef.current = songsRef.current[idx].id;
@@ -454,7 +465,7 @@ export function useYouTubeCast({
     if (!audio) return;
     audio.disableRemotePlayback = false;
     if (!audio.currentSrc && songsRef.current.length > 0) {
-      const firstUrl = songsRef.current[0]?.audioUrl;
+      const firstUrl = resolvePlayableAudioUrl(songsRef.current[0]?.audioUrl);
       if (firstUrl) {
         audio.setAttribute('data-loaded-url', firstUrl);
         audio.src = firstUrl;
@@ -467,9 +478,10 @@ export function useYouTubeCast({
     const audio = audioRef.current as any;
     const active = currentSongRef.current;
     if (active?.audioUrl) {
-      if (audio && audio.getAttribute('data-loaded-url') !== active.audioUrl) {
-        audio.setAttribute('data-loaded-url', active.audioUrl);
-        audio.src = active.audioUrl;
+      const playableUrl = resolvePlayableAudioUrl(active.audioUrl);
+      if (audio && audio.getAttribute('data-loaded-url') !== playableUrl) {
+        audio.setAttribute('data-loaded-url', playableUrl);
+        audio.src = playableUrl;
         audio.load();
       }
       return active;
@@ -477,9 +489,10 @@ export function useYouTubeCast({
 
     const first = songsRef.current[0];
     if (first?.audioUrl) {
-      if (audio && audio.getAttribute('data-loaded-url') !== first.audioUrl) {
-        audio.setAttribute('data-loaded-url', first.audioUrl);
-        audio.src = first.audioUrl;
+      const playableUrl = resolvePlayableAudioUrl(first.audioUrl);
+      if (audio && audio.getAttribute('data-loaded-url') !== playableUrl) {
+        audio.setAttribute('data-loaded-url', playableUrl);
+        audio.src = playableUrl;
         audio.load();
       }
       callbacksRef.current.onSelectSongIndex(0);

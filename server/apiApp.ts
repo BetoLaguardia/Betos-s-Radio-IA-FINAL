@@ -15,7 +15,6 @@ import {
   type StoredSong,
 } from './blobStorage.js';
 import {
-  createSupabaseSignedUploadUrl,
   deleteSongFromSupabase,
   exportSongsToSupabase,
   findSongInSupabase,
@@ -28,9 +27,20 @@ import {
   isSupabaseWriteConfigured,
   incrementSongPlaysInSupabase,
   updateSongLikesInSupabase,
-  uploadMediaToSupabaseStorage,
   upsertSongToSupabase,
 } from './supabaseStorage.js';
+import {
+  fetchExternalAudioTracks,
+  getExternalAudioBaseUrl,
+  getServerExternalAudioConfig,
+  isExternalAudioUploadConfigured,
+  normalizeExternalAudioUrl,
+  uploadAudioBufferToExternalServer,
+} from './externalAudioStorage.js';
+import {
+  isSupabaseStorageUrl,
+  mergeExternalTracksWithMetadata,
+} from '../src/config/audioStorage.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
@@ -214,14 +224,37 @@ apiApp.use((req: Request, res: Response, next: NextFunction) => {
 
 // 0. Health / Storage Status
 apiApp.get('/api/health', (req: Request, res: Response) => {
+  const extCfg = getServerExternalAudioConfig();
   res.json({
     ok: true,
+    externalAudioConfigured: isExternalAudioUploadConfigured(),
+    externalAudioBaseUrl: extCfg.baseUrl,
+    externalAudioListUrl: extCfg.listUrl,
     blobConfigured: isBlobConfigured(),
     supabaseConfigured: isSupabaseConfigured(),
     supabaseWriteConfigured: isSupabaseWriteConfigured(),
     supabaseKeyRole: getSupabaseKeyRole(),
     supabaseKeySources: getSupabaseKeySources(),
   });
+});
+
+// 0.1. External Directory Tracks Proxy/Mapper (reads listar.php & filters size_bytes < 1000)
+apiApp.get('/api/external-tracks', async (req: Request, res: Response): Promise<void> => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const songs = await fetchExternalAudioTracks();
+    res.json({
+      success: true,
+      listUrl: getServerExternalAudioConfig().listUrl,
+      total: songs.length,
+      songs,
+    });
+  } catch (err: any) {
+    console.error('Error fetching external tracks:', err);
+    res.status(502).json({
+      error: err?.message || 'Erro ao carregar lista de faixas do servidor externo.',
+    });
+  }
 });
 
 // 1. Admin Verification Route
@@ -309,10 +342,18 @@ apiApp.post('/api/blob/upload', async (req: Request, res: Response): Promise<voi
   }
 });
 
-// 3. List songs (Reads from Supabase DB when configured, merging/falling back to Vercel Blob or local JSON)
+// 3. List songs (Loads external directory listar.php + merges non-storage metadata from Supabase DB / Blob / local JSON)
 apiApp.get('/api/songs', async (req: Request, res: Response): Promise<void> => {
   try {
     res.setHeader('Cache-Control', 'no-store');
+
+    const externalTracksPromise = fetchExternalAudioTracks().catch((err: any) => {
+      console.warn('External listar.php fetch warning:', err?.message);
+      return [] as StoredSong[];
+    });
+
+    let metadataSongs: StoredSong[] = [];
+    let metadataSource = 'none';
 
     if (isSupabaseConfigured()) {
       try {
@@ -324,48 +365,62 @@ apiApp.get('/api/songs', async (req: Request, res: Response): Promise<void> => {
             const mergedMap = new Map<string, StoredSong>();
             for (const bs of blobSongs) mergedMap.set(bs.id, bs);
             for (const ss of supabaseSongs) mergedMap.set(ss.id, ss);
-            const merged = Array.from(mergedMap.values()).sort((a, b) => {
+            metadataSongs = Array.from(mergedMap.values()).sort((a, b) => {
               const timeA = a.createdAt ? Date.parse(a.createdAt) : 0;
               const timeB = b.createdAt ? Date.parse(b.createdAt) : 0;
               return timeB - timeA;
             });
-            res.json({ songs: merged, source: 'supabase+vercel-blob' });
-            return;
+            metadataSource = 'supabase+vercel-blob';
+          } else {
+            metadataSongs = supabaseSongs;
+            metadataSource = 'supabase';
           }
-
-          res.json({ songs: supabaseSongs, source: 'supabase' });
-          return;
         }
       } catch (supabaseErr: any) {
         console.warn('Supabase read fallback (tables may not be created yet):', supabaseErr?.message);
       }
     }
 
-    if (isBlobConfigured()) {
-      const songs = await listSongsFromBlob();
-      res.json({ songs, source: 'vercel-blob' });
-      return;
+    if (metadataSongs.length === 0 && isBlobConfigured()) {
+      metadataSongs = await listSongsFromBlob();
+      metadataSource = 'vercel-blob';
     }
 
-    const songs = loadLocalSongs();
-    res.json({ songs, source: 'local-json' });
+    if (metadataSongs.length === 0) {
+      metadataSongs = loadLocalSongs();
+      metadataSource = 'local-json';
+    }
+
+    const externalTracks = await externalTracksPromise;
+    const merged = mergeExternalTracksWithMetadata(externalTracks, metadataSongs);
+    const source = externalTracks.length > 0 ? `external-list+${metadataSource}` : metadataSource;
+
+    res.json({ songs: merged, source });
   } catch (err: any) {
     console.error('Error listing songs:', err);
     res.status(500).json({ error: 'Erro ao listar músicas.', details: err?.message });
   }
 });
 
-// 4. Add song metadata entry (Persists to Supabase DB and Vercel Blob / local JSON when configured)
+// 4. Add song metadata entry (Persists metadata + external audio URL to Supabase DB and Blob / local JSON)
 apiApp.post('/api/songs', async (req: Request, res: Response): Promise<void> => {
+  if (!isValidAdminRequest(req)) {
+    res.status(401).json({
+      error: 'Sessão de criador expirada ou inválida. Faça login novamente na Área do Criador.',
+    });
+    return;
+  }
+
   try {
     const body = req.body || {};
+    const normalizedAudioUrl = normalizeExternalAudioUrl(body.audioUrl || '');
     const newSong: StoredSong = {
       id: body.id || `track-${Date.now()}`,
       createdAt: body.createdAt || new Date().toISOString(),
       title: body.title || 'Faixa Sem Título',
       artist: body.artist || "Beto's Radio",
       album: body.album || 'Estúdio Original',
-      audioUrl: body.audioUrl || '',
+      audioUrl: normalizedAudioUrl,
       coverUrl:
         body.coverUrl ||
         'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=800&auto=format&fit=crop&q=80',
@@ -381,7 +436,10 @@ apiApp.post('/api/songs', async (req: Request, res: Response): Promise<void> => 
       ...(body.bandInfo ? { bandInfo: body.bandInfo } : {}),
       ...(body.sourceUrl ? { sourceUrl: body.sourceUrl } : {}),
       ...(body.sunoId !== undefined ? { sunoId: body.sunoId } : {}),
+      ...(typeof body.sortOrder === 'number' ? { sortOrder: body.sortOrder } : {}),
+      ...(body.playlistName ? { playlistName: String(body.playlistName) } : {}),
       likes: typeof body.likes === 'number' ? body.likes : 0,
+      plays: typeof body.plays === 'number' ? body.plays : 0,
     };
 
     const sources: string[] = [];
@@ -460,6 +518,7 @@ apiApp.put('/api/songs/:id', async (req: Request, res: Response): Promise<void> 
     const updatedSong: StoredSong = {
       ...(existing || ({} as StoredSong)),
       ...req.body,
+      audioUrl: normalizeExternalAudioUrl(req.body?.audioUrl ?? existing?.audioUrl ?? ''),
       id,
     };
 
@@ -524,7 +583,17 @@ apiApp.post('/api/songs/:id/like', async (req: Request, res: Response): Promise<
     const localIndex = localSongs.findIndex((s) => s.id === id);
     const localExisting = localIndex !== -1 ? localSongs[localIndex] : null;
 
-    const existing = supabaseExisting || blobExisting || localExisting;
+    let externalExisting: StoredSong | null = null;
+    if (!supabaseExisting && !blobExisting && !localExisting) {
+      try {
+        const extSongs = await fetchExternalAudioTracks();
+        externalExisting = extSongs.find((s) => s.id === id) || null;
+      } catch {
+        // ignore external lookup fallback error
+      }
+    }
+
+    const existing = supabaseExisting || blobExisting || localExisting || externalExisting;
     if (!existing) {
       res.status(404).json({ error: 'Música não encontrada.' });
       return;
@@ -588,7 +657,17 @@ apiApp.post('/api/songs/:id/play', async (req: Request, res: Response): Promise<
     const localIndex = localSongs.findIndex((s) => s.id === id);
     const localExisting = localIndex !== -1 ? localSongs[localIndex] : null;
 
-    const existing = supabaseExisting || blobExisting || localExisting;
+    let externalExisting: StoredSong | null = null;
+    if (!supabaseExisting && !blobExisting && !localExisting) {
+      try {
+        const extSongs = await fetchExternalAudioTracks();
+        externalExisting = extSongs.find((s) => s.id === id) || null;
+      } catch {
+        // ignore external lookup fallback error
+      }
+    }
+
+    const existing = supabaseExisting || blobExisting || localExisting || externalExisting;
     if (!existing) {
       res.status(404).json({ error: 'Música não encontrada.' });
       return;
@@ -630,8 +709,14 @@ apiApp.post('/api/songs/:id/play', async (req: Request, res: Response): Promise<
   }
 });
 
-// 6. Delete song
+// 6. Delete song metadata (never touches Supabase Storage)
 apiApp.delete('/api/songs/:id', async (req: Request, res: Response): Promise<void> => {
+  if (!isValidAdminRequest(req)) {
+    res.status(401).json({
+      error: 'Sessão de criador expirada ou inválida. Faça login novamente na Área do Criador.',
+    });
+    return;
+  }
   const { id } = req.params;
   try {
     if (isSupabaseWriteConfigured()) {
@@ -671,24 +756,37 @@ function escapeHtmlAttr(str: string): string {
 
 async function resolveSongByIdForShare(id: string): Promise<StoredSong | null> {
   if (!id) return null;
+  let found: StoredSong | null = null;
   if (isSupabaseConfigured()) {
     try {
-      const found = await findSongInSupabase(id);
-      if (found) return found;
+      found = await findSongInSupabase(id);
     } catch {
       // fallback
     }
   }
-  if (isBlobConfigured()) {
+  if (!found && isBlobConfigured()) {
     try {
-      const found = await findSongInBlob(id);
-      if (found) return found;
+      found = await findSongInBlob(id);
     } catch {
       // fallback
     }
   }
-  const localSongs = loadLocalSongs();
-  return localSongs.find((s) => s.id === id) || null;
+  if (!found) {
+    const localSongs = loadLocalSongs();
+    found = localSongs.find((s) => s.id === id) || null;
+  }
+  if (!found) {
+    try {
+      const extSongs = await fetchExternalAudioTracks();
+      found = extSongs.find((s) => s.id === id) || null;
+    } catch {
+      // fallback
+    }
+  }
+  if (found && isSupabaseStorageUrl(found.coverUrl)) {
+    return { ...found, coverUrl: '/logo.jpg' };
+  }
+  return found;
 }
 
 function getRequestOrigin(req: Request): string {
@@ -812,8 +910,15 @@ apiApp.get('/api/share-cover', async (req: Request, res: Response): Promise<void
   res.status(404).end();
 });
 
-// 7. Download and Import from Suno Link (uploads to Vercel Blob when configured)
+// 7. Download and Import from Suno Link (uploads audio to External Server when configured)
 apiApp.post('/api/suno/download', async (req: Request, res: Response): Promise<void> => {
+  if (!isValidAdminRequest(req)) {
+    res.status(401).json({
+      error: 'Sessão de criador expirada ou inválida. Faça login novamente na Área do Criador.',
+    });
+    return;
+  }
+
   const { url, customTitle, customLyrics, customStyle, mood, rhythm } = req.body || {};
 
   if (!url || typeof url !== 'string') {
@@ -877,20 +982,16 @@ apiApp.post('/api/suno/download', async (req: Request, res: Response): Promise<v
   const audioBuffer = await fetchUrlBuffer(audioUrlToDownload);
   if (audioBuffer) {
     audioSuccess = true;
-    if (isBlobConfigured()) {
+    if (isExternalAudioUploadConfigured()) {
+      finalAudioUrl = await uploadAudioBufferToExternalServer(
+        audioBuffer,
+        `${trackId}.mp3`,
+        'audio/mpeg'
+      );
+    } else if (isBlobConfigured()) {
       const uploaded = await uploadBufferToBlob(`tracks/${trackId}.mp3`, audioBuffer, 'audio/mpeg');
       finalAudioUrl = uploaded.url;
       blobPathname = uploaded.pathname;
-    } else if (isSupabaseWriteConfigured()) {
-      try {
-        finalAudioUrl = await uploadMediaToSupabaseStorage(`tracks/${trackId}.mp3`, audioBuffer, 'audio/mpeg');
-      } catch (storageErr: any) {
-        console.warn('Supabase storage audio upload fallback:', storageErr?.message);
-        ensureLocalDirs();
-        const audioFilename = `${trackId}.mp3`;
-        fs.writeFileSync(path.resolve(TRACKS_DIR, audioFilename), audioBuffer);
-        finalAudioUrl = `/uploads/tracks/${audioFilename}`;
-      }
     } else {
       ensureLocalDirs();
       const audioFilename = `${trackId}.mp3`;
@@ -913,21 +1014,13 @@ apiApp.post('/api/suno/download', async (req: Request, res: Response): Promise<v
       if (isBlobConfigured()) {
         const uploadedCover = await uploadBufferToBlob(`covers/${trackId}.png`, coverBuffer, 'image/png');
         finalCoverUrl = uploadedCover.url;
-      } else if (isSupabaseWriteConfigured()) {
-        try {
-          finalCoverUrl = await uploadMediaToSupabaseStorage(`covers/${trackId}.png`, coverBuffer, 'image/png');
-        } catch (storageErr: any) {
-          console.warn('Supabase storage cover upload fallback:', storageErr?.message);
-          ensureLocalDirs();
-          const coverFilename = `${trackId}.png`;
-          fs.writeFileSync(path.resolve(COVERS_DIR, coverFilename), coverBuffer);
-          finalCoverUrl = `/uploads/covers/${coverFilename}`;
-        }
-      } else {
+      } else if (!process.env.VERCEL && !process.env.NETLIFY) {
         ensureLocalDirs();
         const coverFilename = `${trackId}.png`;
         fs.writeFileSync(path.resolve(COVERS_DIR, coverFilename), coverBuffer);
         finalCoverUrl = `/uploads/covers/${coverFilename}`;
+      } else {
+        finalCoverUrl = coverUrlToDownload;
       }
     }
   }
@@ -988,7 +1081,46 @@ apiApp.post('/api/suno/download', async (req: Request, res: Response): Promise<v
   });
 });
 
-// 8. Legacy/Local Direct File Upload Fallback (for local dev when BLOB_READ_WRITE_TOKEN is absent)
+// 8. Authenticated External Audio Proxy Upload (server-to-server fallback when browser CORS blocks upload.php or client secret is omitted)
+apiApp.post(
+  '/api/audio/external-upload',
+  uploadMemory.single('audio'),
+  async (req: Request, res: Response): Promise<void> => {
+    if (!isValidAdminRequest(req)) {
+      res.status(401).json({
+        error: 'Sessão de criador expirada ou inválida. Faça login novamente na Área do Criador.',
+      });
+      return;
+    }
+
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Arquivo de áudio (campo audio) é obrigatório.' });
+      return;
+    }
+
+    if (!isExternalAudioUploadConfigured()) {
+      res.status(503).json({
+        error: 'Upload externo de áudio não configurado no servidor (AUDIO_UPLOAD_URL / AUDIO_UPLOAD_SECRET).',
+      });
+      return;
+    }
+
+    try {
+      const url = await uploadAudioBufferToExternalServer(
+        file.buffer,
+        file.originalname || `track-${Date.now()}.mp3`,
+        file.mimetype || 'audio/mpeg'
+      );
+      res.json({ success: true, url });
+    } catch (err: any) {
+      console.error('Error forwarding audio to external server:', err);
+      res.status(502).json({ error: err?.message || 'Falha ao enviar áudio para o servidor externo.' });
+    }
+  }
+);
+
+// 8.1. Direct File Upload Route (Audio -> External Server; Covers/Photos -> Blob/Local/DataURL; Metadata -> Supabase DB)
 apiApp.post(
   '/api/upload',
   uploadMemory.fields([
@@ -997,6 +1129,13 @@ apiApp.post(
     { name: 'bandPhoto', maxCount: 1 },
   ]),
   async (req: Request, res: Response): Promise<void> => {
+    if (!isValidAdminRequest(req)) {
+      res.status(401).json({
+        error: 'Sessão de criador expirada ou inválida. Faça login novamente na Área do Criador.',
+      });
+      return;
+    }
+
     const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
     const body = req.body || {};
 
@@ -1019,82 +1158,62 @@ apiApp.post(
     let coverUrl = 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=800&auto=format&fit=crop&q=80';
     let bandPhotoUrl: string | undefined;
 
-    if (isBlobConfigured()) {
-      const audioExt = path.extname(audioFile.originalname) || '.mp3';
-      const uploadedAudio = await uploadBufferToBlob(
-        `tracks/${Date.now()}-${baseName}${audioExt}`,
-        audioFile.buffer,
-        audioFile.mimetype || 'audio/mpeg'
-      );
-      audioUrl = uploadedAudio.url;
-      blobPathname = uploadedAudio.pathname;
-
-      if (coverFile) {
-        const coverExt = path.extname(coverFile.originalname) || '.jpg';
-        const uploadedCover = await uploadBufferToBlob(
-          `covers/${Date.now()}-cover${coverExt}`,
-          coverFile.buffer,
-          coverFile.mimetype || 'image/jpeg'
+    try {
+      if (isExternalAudioUploadConfigured()) {
+        audioUrl = await uploadAudioBufferToExternalServer(
+          audioFile.buffer,
+          audioFile.originalname || `${trackId}.mp3`,
+          audioFile.mimetype || 'audio/mpeg'
         );
-        coverUrl = uploadedCover.url;
-      }
-
-      if (bandPhotoFile) {
-        const bandExt = path.extname(bandPhotoFile.originalname) || '.jpg';
-        const uploadedBand = await uploadBufferToBlob(
-          `covers/${Date.now()}-band${bandExt}`,
-          bandPhotoFile.buffer,
-          bandPhotoFile.mimetype || 'image/jpeg'
+      } else if (isBlobConfigured()) {
+        const audioExt = path.extname(audioFile.originalname) || '.mp3';
+        const uploadedAudio = await uploadBufferToBlob(
+          `tracks/${Date.now()}-${baseName}${audioExt}`,
+          audioFile.buffer,
+          audioFile.mimetype || 'audio/mpeg'
         );
-        bandPhotoUrl = uploadedBand.url;
-      }
-    } else if (isSupabaseWriteConfigured()) {
-      const saveSupabaseOrLocal = async (
-        file: Express.Multer.File,
-        folder: 'tracks' | 'covers',
-        dir: string,
-        urlPrefix: string,
-        fallbackExt: string
-      ) => {
-        const ext = path.extname(file.originalname) || fallbackExt;
+        audioUrl = uploadedAudio.url;
+        blobPathname = uploadedAudio.pathname;
+      } else {
+        ensureLocalDirs();
+        const ext = path.extname(audioFile.originalname) || '.mp3';
         const safeName = `${Date.now()}-${Math.random().toString(36).substring(2, 8)}${ext}`;
-        try {
-          return await uploadMediaToSupabaseStorage(
-            `${folder}/${safeName}`,
+        fs.writeFileSync(path.resolve(TRACKS_DIR, safeName), audioFile.buffer);
+        audioUrl = `/uploads/tracks/${safeName}`;
+      }
+
+      const saveImageAsset = async (file: Express.Multer.File, suffix: string) => {
+        const ext = path.extname(file.originalname) || '.jpg';
+        const safeName = `${Date.now()}-${suffix}-${Math.random().toString(36).substring(2, 6)}${ext}`;
+        if (isBlobConfigured()) {
+          const uploaded = await uploadBufferToBlob(
+            `covers/${safeName}`,
             file.buffer,
-            file.mimetype || (folder === 'tracks' ? 'audio/mpeg' : 'image/jpeg')
+            file.mimetype || 'image/jpeg'
           );
-        } catch (storageErr: any) {
-          console.warn(`Supabase storage ${folder} fallback:`, storageErr?.message);
-          ensureLocalDirs();
-          fs.writeFileSync(path.resolve(dir, safeName), file.buffer);
-          return `${urlPrefix}/${safeName}`;
+          return uploaded.url;
         }
+        if (!process.env.VERCEL && !process.env.NETLIFY) {
+          ensureLocalDirs();
+          fs.writeFileSync(path.resolve(COVERS_DIR, safeName), file.buffer);
+          return `/uploads/covers/${safeName}`;
+        }
+        const mime = file.mimetype || 'image/jpeg';
+        return `data:${mime};base64,${file.buffer.toString('base64')}`;
       };
 
-      audioUrl = await saveSupabaseOrLocal(audioFile, 'tracks', TRACKS_DIR, '/uploads/tracks', '.mp3');
       if (coverFile) {
-        coverUrl = await saveSupabaseOrLocal(coverFile, 'covers', COVERS_DIR, '/uploads/covers', '.jpg');
+        coverUrl = await saveImageAsset(coverFile, 'cover');
       }
       if (bandPhotoFile) {
-        bandPhotoUrl = await saveSupabaseOrLocal(bandPhotoFile, 'covers', COVERS_DIR, '/uploads/covers', '.jpg');
+        bandPhotoUrl = await saveImageAsset(bandPhotoFile, 'band');
       }
-    } else {
-      ensureLocalDirs();
-      const saveLocal = (file: Express.Multer.File, dir: string, urlPrefix: string, fallbackExt: string) => {
-        const ext = path.extname(file.originalname) || fallbackExt;
-        const safeName = `${Date.now()}-${Math.random().toString(36).substring(2, 8)}${ext}`;
-        fs.writeFileSync(path.resolve(dir, safeName), file.buffer);
-        return `${urlPrefix}/${safeName}`;
-      };
-
-      audioUrl = saveLocal(audioFile, TRACKS_DIR, '/uploads/tracks', '.mp3');
-      if (coverFile) {
-        coverUrl = saveLocal(coverFile, COVERS_DIR, '/uploads/covers', '.jpg');
-      }
-      if (bandPhotoFile) {
-        bandPhotoUrl = saveLocal(bandPhotoFile, COVERS_DIR, '/uploads/covers', '.jpg');
-      }
+    } catch (uploadErr: any) {
+      console.error('Error uploading audio/image assets:', uploadErr);
+      res.status(502).json({
+        error: uploadErr?.message || 'Erro ao enviar arquivos de áudio ou imagem.',
+      });
+      return;
     }
 
     const newSong: StoredSong = {
@@ -1111,7 +1230,7 @@ apiApp.post(
       mood: body.mood && body.mood.trim() ? body.mood.trim() : 'Contemplativo & Profundo',
       rhythm: body.rhythm && body.rhythm.trim() ? body.rhythm.trim() : 'Moderato (100 BPM)',
       duration: Number(body.duration) > 0 ? Math.round(Number(body.duration)) : 120,
-      lyrics: body.lyrics && body.lyrics.trim() ? body.lyrics.trim() : '[Áudio Carregado Localmente com Sucesso]',
+      lyrics: body.lyrics && body.lyrics.trim() ? body.lyrics.trim() : '[Áudio Carregado com Sucesso]',
       nanoBananaPrompt:
         body.nanoBananaPrompt && body.nanoBananaPrompt.trim()
           ? body.nanoBananaPrompt.trim()
@@ -1144,11 +1263,7 @@ apiApp.post(
 
     if (isBlobConfigured()) {
       await saveSongMetadataToBlob(newSong);
-    } else if (!savedToSupabase) {
-      const songs = loadLocalSongs();
-      songs.unshift(newSong);
-      saveLocalSongs(songs);
-    } else {
+    } else if (!process.env.VERCEL && !process.env.NETLIFY) {
       const songs = loadLocalSongs();
       songs.unshift(newSong);
       saveLocalSongs(songs);
@@ -1158,7 +1273,7 @@ apiApp.post(
   }
 );
 
-// 8.1. Upload single asset (audio/cover/bandPhoto) when editing a song
+// 8.2. Upload single asset (audio -> External Server; cover/bandPhoto -> Blob / Local / DataURL; never Supabase Storage)
 apiApp.post(
   '/api/upload-asset',
   uploadMemory.single('file'),
@@ -1182,31 +1297,51 @@ apiApp.post(
     const safeName = `${Date.now()}-${Math.random().toString(36).substring(2, 8)}${ext}`;
 
     try {
+      if (folder === 'tracks') {
+        if (isExternalAudioUploadConfigured()) {
+          const url = await uploadAudioBufferToExternalServer(
+            file.buffer,
+            file.originalname || safeName,
+            file.mimetype || 'audio/mpeg'
+          );
+          res.json({ url });
+          return;
+        }
+        if (isBlobConfigured()) {
+          const uploaded = await uploadBufferToBlob(
+            `tracks/${safeName}`,
+            file.buffer,
+            file.mimetype || 'audio/mpeg'
+          );
+          res.json({ url: uploaded.url });
+          return;
+        }
+        ensureLocalDirs();
+        fs.writeFileSync(path.resolve(TRACKS_DIR, safeName), file.buffer);
+        res.json({ url: `/uploads/tracks/${safeName}` });
+        return;
+      }
+
+      // Image assets (covers / band photos): never stored in Supabase Storage
       if (isBlobConfigured()) {
         const uploaded = await uploadBufferToBlob(
-          `${folder}/${safeName}`,
+          `covers/${safeName}`,
           file.buffer,
-          file.mimetype || (folder === 'tracks' ? 'audio/mpeg' : 'image/jpeg')
+          file.mimetype || 'image/jpeg'
         );
         res.json({ url: uploaded.url });
         return;
       }
 
-      if (isSupabaseWriteConfigured()) {
-        const publicUrl = await uploadMediaToSupabaseStorage(
-          `${folder}/${safeName}`,
-          file.buffer,
-          file.mimetype || (folder === 'tracks' ? 'audio/mpeg' : 'image/jpeg')
-        );
-        res.json({ url: publicUrl });
+      if (!process.env.VERCEL && !process.env.NETLIFY) {
+        ensureLocalDirs();
+        fs.writeFileSync(path.resolve(COVERS_DIR, safeName), file.buffer);
+        res.json({ url: `/uploads/covers/${safeName}` });
         return;
       }
 
-      ensureLocalDirs();
-      const targetDir = folder === 'tracks' ? TRACKS_DIR : COVERS_DIR;
-      const urlPrefix = folder === 'tracks' ? '/uploads/tracks' : '/uploads/covers';
-      fs.writeFileSync(path.resolve(targetDir, safeName), file.buffer);
-      res.json({ url: `${urlPrefix}/${safeName}` });
+      const mime = file.mimetype || 'image/jpeg';
+      res.json({ url: `data:${mime};base64,${file.buffer.toString('base64')}` });
     } catch (err: any) {
       console.error('Error uploading asset:', err);
       res.status(500).json({ error: err?.message || 'Erro ao enviar arquivo.' });
@@ -1410,43 +1545,7 @@ apiApp.get('/api/supabase/inspect', async (req: Request, res: Response): Promise
   }
 });
 
-// 11.2. Supabase: Gerar URL assinada para upload direto do navegador ao Supabase Storage (bypassa limite de 4.5MB da Vercel/Netlify)
-apiApp.post('/api/supabase/signed-upload-url', async (req: Request, res: Response): Promise<void> => {
-  if (!isValidAdminRequest(req)) {
-    res.status(401).json({ error: 'Sessão de criador expirada ou inválida. Faça login novamente.' });
-    return;
-  }
-
-  if (!isSupabaseConfigured()) {
-    res.status(503).json({
-      error: 'SUPABASE_URL não configurada nas variáveis de ambiente do servidor.',
-    });
-    return;
-  }
-
-  if (!isSupabaseWriteConfigured()) {
-    res.status(403).json({
-      error: `Supabase em modo somente leitura (role atual: ${getSupabaseKeyRole()}). Defina SUPABASE_SECRET_KEY (sb_secret_...) ou SUPABASE_SERVICE_ROLE_KEY nas variáveis de ambiente do servidor.`,
-    });
-    return;
-  }
-
-  const rawFolder = req.body?.folder === 'covers' ? 'covers' : 'tracks';
-  const rawName = typeof req.body?.filename === 'string' ? req.body.filename : 'file';
-  const ext = path.extname(rawName).toLowerCase() || (rawFolder === 'tracks' ? '.mp3' : '.jpg');
-  const safeExt = ext.replace(/[^a-z0-9.]/g, '') || (rawFolder === 'tracks' ? '.mp3' : '.jpg');
-  const storagePath = `${rawFolder}/${Date.now()}-${Math.random().toString(36).substring(2, 8)}${safeExt}`;
-
-  try {
-    const signed = await createSupabaseSignedUploadUrl(storagePath);
-    res.json(signed);
-  } catch (err: any) {
-    console.error('Error creating Supabase signed upload URL:', err);
-    res.status(500).json({ error: err?.message || 'Erro ao gerar URL de upload do Supabase Storage.' });
-  }
-});
-
-// 12. Supabase: Retorna o Script SQL para Criação das Tabelas em Novo Banco
+// 12. Supabase: Retorna o Script SQL para Criação das Tabelas (Somente Metadados)
 apiApp.get('/api/supabase/sql', (req: Request, res: Response): void => {
   if (!isValidAdminRequest(req)) {
     res.status(401).json({ error: 'Acesso restrito ao criador.' });
@@ -1637,26 +1736,34 @@ apiApp.post('/api/supabase/migrate-remote', async (req: Request, res: Response):
       fallbackFilename: string
     ): Promise<string | undefined> => {
       if (!assetUrl) return undefined;
-      if (!assetUrl.startsWith('/')) return assetUrl;
+      const cleanRaw = assetUrl.trim();
+      const isLegacySupabaseAudio =
+        folder === 'tracks' && /supabase\.co\/storage\/v1\/object\//i.test(cleanRaw);
+      if (!cleanRaw.startsWith('/') && !isLegacySupabaseAudio) return cleanRaw;
 
-      const fullUrl = `${baseUrl}${assetUrl}`;
+      const fullUrl = cleanRaw.startsWith('/') ? `${baseUrl}${cleanRaw}` : cleanRaw;
       const buf = await fetchUrlBuffer(fullUrl);
       if (!buf) {
         return fullUrl;
       }
 
-      const filename = path.basename(assetUrl) || fallbackFilename;
+      const filename = path.basename(cleanRaw.split('?')[0]) || fallbackFilename;
       const contentType = guessContentType(filename, folder === 'tracks' ? 'audio' : 'image');
 
-      try {
-        return await uploadMediaToSupabaseStorage(`${folder}/${filename}`, buf, contentType);
-      } catch (storageErr: any) {
-        console.warn(`Fallback local for ${folder}/${filename}:`, storageErr?.message);
+      if (folder === 'tracks' && isExternalAudioUploadConfigured()) {
+        return await uploadAudioBufferToExternalServer(buf, filename, contentType);
+      }
+      if (isBlobConfigured()) {
+        const uploaded = await uploadBufferToBlob(`${folder}/${filename}`, buf, contentType);
+        return uploaded.url;
+      }
+      if (!process.env.VERCEL && !process.env.NETLIFY) {
         ensureLocalDirs();
         const targetDir = folder === 'tracks' ? TRACKS_DIR : COVERS_DIR;
         fs.writeFileSync(path.resolve(targetDir, filename), buf);
         return `/uploads/${folder}/${filename}`;
       }
+      return fullUrl;
     };
 
     const migratedSongs: StoredSong[] = [];

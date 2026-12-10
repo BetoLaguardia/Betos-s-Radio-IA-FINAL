@@ -30,7 +30,8 @@ import { Song, BandInfo, GeneratedComposition } from '../types/song';
 import { SunoDownloaderModal } from './SunoDownloaderModal';
 import { GeminiComposerModal } from './GeminiComposerModal';
 import { NanoBananaBandModal } from './NanoBananaBandModal';
-import { uploadSongViaVercelBlob, uploadMediaAsset } from '../utils/blobClientUpload';
+import { uploadSongToExternalServerAndSave, uploadMediaAsset } from '../utils/externalAudioUpload';
+import { isSupabaseStorageUrl } from '../config/audioStorage';
 
 interface AdminPanelModalProps {
   isOpen: boolean;
@@ -252,7 +253,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         await onRefreshSongs();
       }
       setSupabaseMsg(
-        `Sincronização concluída: ${data.migratedCount} faixa(s) e capas transferidas de ${targetUrl} para o Supabase Storage e tabelas SQL.`
+        `Sincronização concluída: ${data.migratedCount} faixa(s) e capas transferidas de ${targetUrl} para o Servidor Externo e tabelas SQL do Supabase.`
       );
     } catch (err: any) {
       setSupabaseError(err?.message || 'Erro ao sincronizar catálogo remoto.');
@@ -343,7 +344,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setUploadError(null);
 
     try {
-      const { song, viaBlob, viaSupabase } = await uploadSongViaVercelBlob({
+      const { song, viaSupabase } = await uploadSongToExternalServerAndSave({
         audioFile: directAudioFile,
         coverFile: directCoverFile,
         bandPhotoFile: directBandPhotoFile,
@@ -364,10 +365,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
       setUploadMsg(
         viaSupabase
-          ? 'Áudio, capa e metadados salvos diretamente no Supabase (Storage + Tabelas SQL)!'
-          : viaBlob
-          ? 'Áudio salvo com sucesso no Vercel Blob (acesso público) e adicionado à Rádio!'
-          : 'Áudio e dados salvos com sucesso no servidor da rádio!'
+          ? 'Áudio enviado ao servidor externo e metadados salvos no Supabase Database!'
+          : 'Áudio enviado ao servidor externo e faixa adicionada ao acervo da Rádio!'
       );
       setLastUploadedSong(song);
       onSongAdded(song, true);
@@ -380,7 +379,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setDirectLyrics('');
       setDirectNanoBananaPrompt('');
     } catch (err: any) {
-      setUploadError(err?.message || 'Erro ao enviar arquivo para o Vercel Blob.');
+      setUploadError(err?.message || 'Erro ao enviar arquivo para o servidor externo de áudio.');
     } finally {
       setUploading(false);
       setUploadStage(null);
@@ -567,7 +566,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveTab('catalog')}
+            onClick={() => {
+              setActiveTab('catalog');
+              void onRefreshSongs?.();
+            }}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-xl transition-all font-semibold ${
               activeTab === 'catalog'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 shadow-sm'
@@ -647,7 +649,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 {uploading && (
                   <div className="p-3.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 space-y-2">
                     <div className="flex items-center justify-between text-xs font-mono-code text-cyan-200">
-                      <span>{uploadStage || 'Enviando para o Vercel Blob...'}</span>
+                      <span>{uploadStage || 'Enviando áudio para o servidor externo...'}</span>
                       <span className="font-bold">{uploadProgress}%</span>
                     </div>
                     <div className="w-full h-2 rounded-full bg-black/50 overflow-hidden">
@@ -674,8 +676,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     />
                     <span className="text-[10px] text-white/40 font-mono-code">
                       {directAudioFile
-                        ? `${directAudioFile.name} (${(directAudioFile.size / (1024 * 1024)).toFixed(2)} MB) • Upload direto Vercel Blob`
-                        : 'Suporta arquivos maiores que 4,5 MB (upload direto Vercel Blob)'}
+                        ? `${directAudioFile.name} (${(directAudioFile.size / (1024 * 1024)).toFixed(2)} MB) • Servidor Externo`
+                        : 'Envio direto do áudio para o servidor externo (URL salva no Supabase DB)'}
                     </span>
                   </div>
 
@@ -822,7 +824,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       ) : (
                         <>
                           <Upload className="w-4 h-4" />
-                          <span>Enviar MP3, Capa e Metadados para o Supabase / Rádio</span>
+                          <span>Enviar Áudio ao Servidor Externo & Salvar no Supabase</span>
                         </>
                       )}
                     </button>
@@ -885,15 +887,26 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 <h3 className="text-sm font-bold font-heading text-white">
                   Acervo Completo da Rádio ({songs.length} faixas)
                 </h3>
-                <div className="relative w-full sm:w-72">
-                  <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    placeholder="Buscar faixa, artista ou álbum..."
-                    value={catalogSearch}
-                    onChange={(e) => setCatalogSearch(e.target.value)}
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-black/40 border border-white/15 text-xs text-white font-mono-code placeholder:text-white/30 focus:outline-none focus:border-cyan-400"
-                  />
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  {onRefreshSongs && (
+                    <button
+                      onClick={() => void onRefreshSongs()}
+                      title="Recarregar faixas do servidor"
+                      className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/75 hover:text-cyan-300 border border-white/15 transition-all flex-shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <div className="relative w-full sm:w-72">
+                    <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      placeholder="Buscar faixa, artista ou álbum..."
+                      value={catalogSearch}
+                      onChange={(e) => setCatalogSearch(e.target.value)}
+                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-black/40 border border-white/15 text-xs text-white font-mono-code placeholder:text-white/30 focus:outline-none focus:border-cyan-400"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -943,7 +956,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <img
-                            src={song.coverUrl || '/logo.jpg'}
+                            src={
+                              song.coverUrl && !isSupabaseStorageUrl(song.coverUrl)
+                                ? song.coverUrl
+                                : '/logo.jpg'
+                            }
                             alt={song.title}
                             className="w-12 h-12 rounded-lg object-cover flex-shrink-0 border border-white/10"
                             onError={(e) => {

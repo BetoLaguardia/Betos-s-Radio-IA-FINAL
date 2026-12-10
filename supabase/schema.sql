@@ -1,8 +1,9 @@
 -- =============================================================================
--- Beto's Radio — Schema SQL para Novo Banco Supabase
--- Execute este script no SQL Editor de um NOVO projeto Supabase.
--- Ele cria 4 tabelas dedicadas (músicas, capas, imagens da banda e letras),
--- índices, políticas de segurança (RLS) e bucket de mídia opcional.
+-- Beto's Radio — Schema SQL para Supabase Database (Somente Metadados)
+-- Execute este script no SQL Editor do Supabase.
+-- Ele cria 4 tabelas dedicadas (músicas + URL externa do áudio, capas,
+-- imagens da banda e letras), índices e políticas de segurança (RLS).
+-- Os arquivos binários de áudio ficam no servidor externo configurado.
 -- =============================================================================
 
 -- Extensão necessária para geração de UUIDs (já ativa na maioria dos projetos Supabase)
@@ -23,11 +24,17 @@ CREATE TABLE IF NOT EXISTS public.radio_songs (
   suno_id TEXT,
   likes INTEGER NOT NULL DEFAULT 0,
   plays INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER,
+  playlist_name TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE public.radio_songs
   ADD COLUMN IF NOT EXISTS plays INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.radio_songs
+  ADD COLUMN IF NOT EXISTS sort_order INTEGER;
+ALTER TABLE public.radio_songs
+  ADD COLUMN IF NOT EXISTS playlist_name TEXT;
 
 -- 2. Tabela de Capas dos Álbuns / Singles (radio_covers)
 CREATE TABLE IF NOT EXISTS public.radio_covers (
@@ -128,14 +135,3 @@ CREATE POLICY "Authenticated write radio_lyrics"
   TO authenticated
   USING (true)
   WITH CHECK (true);
-
--- (Opcional) Bucket público no Supabase Storage para hospedar MP3, capas e fotos de bandas
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('betos-radio-media', 'betos-radio-media', true)
-ON CONFLICT (id) DO NOTHING;
-
-DROP POLICY IF EXISTS "Public read betos-radio-media" ON storage.objects;
-CREATE POLICY "Public read betos-radio-media"
-  ON storage.objects FOR SELECT
-  TO anon, authenticated
-  USING (bucket_id = 'betos-radio-media');

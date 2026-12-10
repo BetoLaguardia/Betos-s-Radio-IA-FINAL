@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Download, Upload, Link2, Music2, Image as ImageIcon, Sparkles, Check, AlertCircle, Loader2, ArrowRight } from 'lucide-react';
 import { Song } from '../types/song';
 import { useAdmin } from '../context/AdminContext';
-import { uploadSongViaVercelBlob } from '../utils/blobClientUpload';
+import { uploadSongToExternalServerAndSave } from '../utils/externalAudioUpload';
 
 interface SunoDownloaderModalProps {
   isOpen: boolean;
@@ -127,7 +127,7 @@ export const SunoDownloaderModal: React.FC<SunoDownloaderModalProps> = ({
     setSuccessResult(null);
 
     try {
-      const { song, viaBlob, viaSupabase } = await uploadSongViaVercelBlob({
+      const { song, viaSupabase } = await uploadSongToExternalServerAndSave({
         audioFile,
         coverFile,
         bandPhotoFile,
@@ -146,10 +146,8 @@ export const SunoDownloaderModal: React.FC<SunoDownloaderModalProps> = ({
       setSuccessResult({
         song,
         message: viaSupabase
-          ? 'Arquivo de áudio, capa e metadados salvos diretamente no Supabase!'
-          : viaBlob
-          ? 'Arquivo de áudio e capa salvos com acesso público no Vercel Blob!'
-          : 'Arquivo de áudio, capa e metadados enviados com sucesso para o servidor!',
+          ? 'Áudio enviado ao servidor externo e metadados salvos no Supabase Database!'
+          : 'Arquivo de áudio enviado ao servidor externo e adicionado à Rádio!',
       });
       onSongAdded(song, false);
     } catch (err: any) {
@@ -232,7 +230,7 @@ export const SunoDownloaderModal: React.FC<SunoDownloaderModalProps> = ({
               </div>
               <p className="text-sm font-bold text-white truncate">{successResult.song.title}</p>
               <p className="text-xs text-white/60 truncate">
-                Salvo em: <span className="font-mono-code text-white/80">{successResult.song.blobPathname || 'Vercel Blob / Catálogo'}</span>
+                URL do áudio: <span className="font-mono-code text-white/80">{successResult.song.audioUrl}</span>
               </p>
             </div>
             <button
@@ -506,12 +504,12 @@ export const SunoDownloaderModal: React.FC<SunoDownloaderModalProps> = ({
                 {loading ? (
                   <>
                     <Loader2 className="w-5 h-5 animate-spin" />
-                    <span>Enviando para Vercel Blob ({uploadProgress}%)...</span>
+                    <span>Enviando para Servidor Externo ({uploadProgress}%)...</span>
                   </>
                 ) : (
                   <>
                     <Upload className="w-5 h-5" />
-                    <span>Fazer Upload para Vercel Blob e Adicionar à Rádio AI</span>
+                    <span>Enviar Áudio para Servidor Externo e Salvar no Supabase</span>
                   </>
                 )}
               </button>

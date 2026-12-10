@@ -23,6 +23,8 @@ export interface StoredSong {
   fileSize?: number;
   likes?: number;
   plays?: number;
+  sortOrder?: number;
+  playlistName?: string;
   createdAt?: string;
 }
 

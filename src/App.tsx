@@ -11,6 +11,14 @@ import { useAdmin } from './context/AdminContext';
 import { generateAutomaticLyrics } from './utils/lyricGenerator';
 import { loadCachedDurations, probeAudioDuration, saveCachedDuration } from './utils/audioDuration';
 import { useYouTubeCast } from './hooks/useYouTubeCast';
+import {
+  getAudioStorageConfig,
+  isSupabaseStorageUrl,
+  mapExternalListedTracksToSongs,
+  mergeExternalTracksWithMetadata,
+  resolvePlayableAudioUrl,
+  type ExternalTracksListResponse,
+} from './config/audioStorage';
 
 function getAbsoluteArtworkUrl(url?: string): string {
   const fallback = `${window.location.origin}/logo.jpg`;
@@ -144,18 +152,55 @@ export default function App() {
     }
   };
 
-  // Fetch songs from server (Supabase / Vercel Blob / local JSON)
+  // Fetch songs directly from VITE_AUDIO_LIST_URL (listar.php) and merge safe DB metadata
   const fetchSongs = async (preserveCurrentTrack = false) => {
     try {
-      const res = await fetch('/api/songs', { cache: 'no-store' });
-      const data = await res.json();
-      if (Array.isArray(data.songs)) {
+      const { listUrl, baseUrl } = getAudioStorageConfig();
+
+      const externalFetch = fetch(listUrl, { cache: 'no-store' })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return (await r.json()) as ExternalTracksListResponse;
+        })
+        .catch(async () => {
+          const proxyRes = await fetch('/api/external-tracks', { cache: 'no-store' });
+          if (!proxyRes.ok) return null;
+          const proxyJson = await proxyRes.json();
+          return Array.isArray(proxyJson.songs) ? (proxyJson.songs as Song[]) : null;
+        });
+
+      const metadataFetch = fetch('/api/songs', { cache: 'no-store' })
+        .then(async (r) => {
+          if (!r.ok) return [] as Song[];
+          const json = await r.json();
+          return Array.isArray(json.songs) ? (json.songs as Song[]) : [];
+        })
+        .catch(() => [] as Song[]);
+
+      const [externalRaw, metadataSongs] = await Promise.all([externalFetch, metadataFetch]);
+
+      let externalSongs: Song[] = [];
+      if (Array.isArray(externalRaw)) {
+        externalSongs = externalRaw;
+      } else if (externalRaw && typeof externalRaw === 'object') {
+        externalSongs = mapExternalListedTracksToSongs(externalRaw, baseUrl);
+      }
+
+      const mergedSongs = mergeExternalTracksWithMetadata(externalSongs, metadataSongs);
+
+      if (mergedSongs.length > 0 || songsRef.current.length === 0) {
         const cached = loadCachedDurations();
-        const nextSongs = (data.songs as Song[]).map((song) =>
-          song.audioUrl && cached[song.audioUrl]
-            ? { ...song, duration: cached[song.audioUrl] }
-            : song
-        );
+        const nextSongs = mergedSongs.map((song) => {
+          const playableUrl = resolvePlayableAudioUrl(song.audioUrl, baseUrl);
+          const safeCoverUrl =
+            song.coverUrl && !isSupabaseStorageUrl(song.coverUrl) ? song.coverUrl : '/logo.jpg';
+          return {
+            ...song,
+            audioUrl: playableUrl,
+            coverUrl: safeCoverUrl,
+            ...(playableUrl && cached[playableUrl] ? { duration: cached[playableUrl] } : {}),
+          };
+        });
 
         let orderedSongs: Song[];
         if (sessionOrderRef.current.length === 0) {
@@ -203,7 +248,7 @@ export default function App() {
         }
       }
     } catch (err) {
-      console.error('Failed to load songs from backend:', err);
+      console.error('Failed to load songs from external server:', err);
     }
   };
 
@@ -329,13 +374,14 @@ export default function App() {
     if (!audio) return;
 
     if (currentSong?.audioUrl) {
+      const playableUrl = resolvePlayableAudioUrl(currentSong.audioUrl);
       syncMediaSessionMetadata(currentSong);
-      if (audio.getAttribute('data-loaded-url') !== currentSong.audioUrl) {
-        audio.setAttribute('data-loaded-url', currentSong.audioUrl);
-        audio.src = currentSong.audioUrl;
+      if (audio.getAttribute('data-loaded-url') !== playableUrl) {
+        audio.setAttribute('data-loaded-url', playableUrl);
+        audio.src = playableUrl;
         audio.load();
         setCurrentTime(0);
-        setDuration(resolvedDurations[currentSong.audioUrl] ?? currentSong.duration ?? 0);
+        setDuration(resolvedDurations[playableUrl] ?? currentSong.duration ?? 0);
         if (desiredPlayingRef.current && castModeRef.current !== 'chromecast') {
           isSwitchingTrackRef.current = true;
           attemptAudioPlay(audio);
@@ -445,7 +491,9 @@ export default function App() {
       const ogDescription = document.querySelector('meta[property="og:description"]');
       const ogImage = document.querySelector('meta[property="og:image"]');
       const twitterImage = document.querySelector('meta[name="twitter:image"]');
-      const resolvedCover = getAbsoluteArtworkUrl(song?.coverUrl || '/logo.jpg');
+      const rawCover =
+        song?.coverUrl && !isSupabaseStorageUrl(song.coverUrl) ? song.coverUrl : '/logo.jpg';
+      const resolvedCover = getAbsoluteArtworkUrl(rawCover);
       if (ogTitle) {
         ogTitle.setAttribute('content', "Beto's Radio - Rádio com poder IA");
       }
@@ -477,9 +525,11 @@ export default function App() {
 
     registerMediaSessionActionHandlers();
 
-    const resolvedUrl = song.coverUrl?.startsWith('data:')
+    const safeCover =
+      song.coverUrl && !isSupabaseStorageUrl(song.coverUrl) ? song.coverUrl : '/logo.jpg';
+    const resolvedUrl = safeCover.startsWith('data:')
       ? `${window.location.origin}/api/share-cover?track=${encodeURIComponent(song.id)}`
-      : getAbsoluteArtworkUrl(song.coverUrl || '/logo.jpg');
+      : getAbsoluteArtworkUrl(safeCover);
 
     const metadataKey = `${song.id}|${song.title || ''}|${song.artist || ''}|${song.album || ''}|${resolvedUrl}`;
     if (lastMediaMetadataKeyRef.current === metadataKey && ms.metadata) {
@@ -587,17 +637,17 @@ export default function App() {
       const t = audio.currentTime;
       setCurrentTime(t);
 
-      // Warm up next track in background once current track is stably playing
+      // Warm up next track metadata/connection in background without CORS fetch errors
       if (t > 4 && audio.readyState >= 3 && songsRef.current.length > 1 && currentSongIndexRef.current !== null) {
         const nextIdx = (currentSongIndexRef.current + 1) % songsRef.current.length;
         const nextUrl = songsRef.current[nextIdx]?.audioUrl;
         if (nextUrl && prefetchedNextUrlRef.current !== nextUrl) {
           prefetchedNextUrlRef.current = nextUrl;
-          fetch(nextUrl, {
-            method: 'GET',
-            headers: { Range: 'bytes=0-262143' },
-            mode: 'cors',
-          }).catch(() => {});
+          void probeAudioDuration(nextUrl).then((measured) => {
+            if (measured && measured > 0) {
+              saveCachedDuration(nextUrl, measured);
+            }
+          });
         }
       }
 
@@ -791,9 +841,10 @@ export default function App() {
       navigator.mediaSession.playbackState = 'playing';
     }
 
-    if (audio.getAttribute('data-loaded-url') !== targetSong.audioUrl) {
-      audio.setAttribute('data-loaded-url', targetSong.audioUrl);
-      audio.src = targetSong.audioUrl;
+    const playableUrl = resolvePlayableAudioUrl(targetSong.audioUrl);
+    if (audio.getAttribute('data-loaded-url') !== playableUrl) {
+      audio.setAttribute('data-loaded-url', playableUrl);
+      audio.src = playableUrl;
       audio.load();
     } else {
       audio.currentTime = 0;
@@ -831,10 +882,11 @@ export default function App() {
     } else {
       desiredPlayingRef.current = true;
       ensureAudioOutputSettings(audio);
-      if (audio.getAttribute('data-loaded-url') !== currentSongRef.current.audioUrl) {
+      const playableUrl = resolvePlayableAudioUrl(currentSongRef.current.audioUrl);
+      if (audio.getAttribute('data-loaded-url') !== playableUrl) {
         isSwitchingTrackRef.current = true;
-        audio.setAttribute('data-loaded-url', currentSongRef.current.audioUrl);
-        audio.src = currentSongRef.current.audioUrl;
+        audio.setAttribute('data-loaded-url', playableUrl);
+        audio.src = playableUrl;
         audio.load();
       }
       syncMediaSessionMetadata(currentSongRef.current);

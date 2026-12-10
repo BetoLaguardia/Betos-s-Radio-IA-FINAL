@@ -22,6 +22,7 @@ import {
 import { Song } from '../types/song';
 import { AudioVisualizer } from './AudioVisualizer';
 import { useAdmin } from '../context/AdminContext';
+import { isSupabaseStorageUrl } from '../config/audioStorage';
 
 interface TopPlayerProps {
   currentSong: Song | null;
@@ -149,7 +150,7 @@ export const TopPlayer: React.FC<TopPlayerProps> = ({
 
       <div className="flex flex-col lg:flex-row items-center gap-6 lg:gap-10">
         {/* Left: Vinyl & Album Art Showcase */}
-        <div className="relative flex-shrink-0 group">
+        <div className="relative flex-shrink-0 group lg:mr-8">
           {/* Vinyl disc sliding out when playing */}
           <div
             className={`absolute top-0 left-0 w-44 h-44 md:w-52 md:h-52 rounded-full bg-neutral-950 border-4 border-neutral-800 shadow-2xl flex items-center justify-center transition-all duration-700 ease-out pointer-events-none ${
@@ -177,7 +178,11 @@ export const TopPlayer: React.FC<TopPlayerProps> = ({
           {/* Sleeve Cover Art */}
           <div className="relative w-44 h-44 md:w-52 md:h-52 rounded-2xl overflow-hidden shadow-2xl border-2 border-amber-400/30 z-10 bg-neutral-900">
             <img
-              src={currentSong?.coverUrl || '/logo.jpg'}
+              src={
+                currentSong?.coverUrl && !isSupabaseStorageUrl(currentSong.coverUrl)
+                  ? currentSong.coverUrl
+                  : '/logo.jpg'
+              }
               alt={currentSong?.title || 'Capa'}
               className={`w-full h-full object-cover transition-transform duration-700 ${
                 isPlaying ? 'scale-105' : 'scale-100'
@@ -351,7 +356,11 @@ export const TopPlayer: React.FC<TopPlayerProps> = ({
                   ) : (
                     <>
                       <img
-                        src={currentSong.coverUrl || '/logo.jpg'}
+                        src={
+                          currentSong.coverUrl && !isSupabaseStorageUrl(currentSong.coverUrl)
+                            ? currentSong.coverUrl
+                            : '/logo.jpg'
+                        }
                         alt={currentSong.title}
                         className="w-4 h-4 rounded object-cover border border-white/25 flex-shrink-0"
                         onError={(e) => {
