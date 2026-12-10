@@ -157,14 +157,39 @@ export function resolveAudioUploadResponseUrl(
 }
 
 /**
- * Resolves a stored audio URL for direct playback in `<audio>` and Cast without Supabase Storage URL signing.
+ * Mandatory audio URL normalizer:
+ * - Converts any legacy `supabase.co` or `/storage/v1/object/public/betos-radio-media/tracks/` URL
+ *   by extracting its filename (basename) and pointing to `https://usafastleilao.com/radio/musicas/${filename}`.
+ * - Keeps URLs already pointing to `VITE_AUDIO_BASE_URL` (`https://usafastleilao.com/radio/musicas/`) untouched.
  */
-export function resolvePlayableAudioUrl(
-  audioUrl?: string | null,
+export function resolveAudioUrl(
+  rawUrl?: string | null,
   baseUrlOverride?: string
 ): string {
-  const raw = typeof audioUrl === 'string' ? audioUrl.trim() : '';
+  const raw = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!raw) return '';
+
+  const baseUrl = (
+    baseUrlOverride ?? getAudioStorageConfig().baseUrl ?? DEFAULT_AUDIO_BASE_URL
+  ).replace(/\/+$/, '');
+  const externalPrefix = `${baseUrl}/`;
+
+  if (
+    raw.startsWith(externalPrefix) ||
+    raw.startsWith('https://usafastleilao.com/radio/musicas/')
+  ) {
+    return raw;
+  }
+
+  if (
+    /\/storage\/v1\/object\/public\/betos-radio-media\/tracks\//i.test(raw) ||
+    /supabase\.co/i.test(raw)
+  ) {
+    const withoutQuery = raw.split(/[?#]/)[0];
+    const filename = withoutQuery.split('/').filter(Boolean).pop() || '';
+    if (!filename) return '';
+    return `${baseUrl}/${filename}`;
+  }
 
   if (/^https?:\/\//i.test(raw) || raw.startsWith('blob:') || raw.startsWith('data:')) {
     return raw;
@@ -175,14 +200,23 @@ export function resolvePlayableAudioUrl(
     return raw;
   }
 
-  const baseUrl = (baseUrlOverride ?? getAudioStorageConfig().baseUrl).replace(/\/+$/, '');
   const cleanRel = raw.replace(/^\/+/, '');
   return baseUrl ? `${baseUrl}/${cleanRel}` : raw;
 }
 
 /**
+ * Resolves a stored audio URL for direct playback in `<audio>` and Cast without Supabase Storage URL signing.
+ */
+export function resolvePlayableAudioUrl(
+  audioUrl?: string | null,
+  baseUrlOverride?: string
+): string {
+  return resolveAudioUrl(audioUrl, baseUrlOverride);
+}
+
+/**
  * Converts `data.tracks` from `listar.php` into playable `Song[]`,
- * filtering out invalid/empty files (`size_bytes < 1000`) and blocked `supabase.co/storage` URLs.
+ * filtering out invalid/empty files (`size_bytes < 1000`) and normalizing any URL via `resolveAudioUrl`.
  */
 export function mapExternalListedTracksToSongs(
   payload: ExternalTracksListResponse | null | undefined,
@@ -209,11 +243,11 @@ export function mapExternalListedTracksToSongs(
         ? `${effectiveBaseUrl}/${encodeURIComponent(track.filename.trim())}`
         : '');
 
-    if (!rawAudio || isSupabaseStorageUrl(rawAudio)) {
+    if (!rawAudio) {
       continue;
     }
 
-    const playableUrl = resolvePlayableAudioUrl(rawAudio, effectiveBaseUrl);
+    const playableUrl = resolveAudioUrl(rawAudio, effectiveBaseUrl);
     if (!playableUrl || isSupabaseStorageUrl(playableUrl)) {
       continue;
     }
@@ -261,8 +295,9 @@ export function mergeExternalTracksWithMetadata(
   const byMatchKey = new Map<string, Song>();
 
   for (const meta of safeMeta) {
-    if (meta.audioUrl && !isSupabaseStorageUrl(meta.audioUrl)) {
-      byAudioUrl.set(meta.audioUrl, meta);
+    const normalizedMetaUrl = resolveAudioUrl(meta.audioUrl);
+    if (normalizedMetaUrl) {
+      byAudioUrl.set(normalizedMetaUrl, meta);
     }
     const key = buildTrackMatchKey(meta.title || meta.audioUrl);
     if (key && !byMatchKey.has(key)) {
@@ -274,26 +309,32 @@ export function mergeExternalTracksWithMetadata(
   const result: Song[] = [];
 
   for (const ext of externalSongs) {
-    const matchKey = buildTrackMatchKey(ext.title || ext.audioUrl);
-    const meta = byAudioUrl.get(ext.audioUrl) || (matchKey ? byMatchKey.get(matchKey) : undefined);
-    seenUrls.add(ext.audioUrl);
+    const normalizedExtUrl = resolveAudioUrl(ext.audioUrl);
+    if (!normalizedExtUrl) continue;
+    const matchKey = buildTrackMatchKey(ext.title || normalizedExtUrl);
+    const meta = byAudioUrl.get(normalizedExtUrl) || (matchKey ? byMatchKey.get(matchKey) : undefined);
+    seenUrls.add(normalizedExtUrl);
 
     if (meta) {
       result.push({
         ...meta,
-        audioUrl: ext.audioUrl,
+        audioUrl: normalizedExtUrl,
         title: ext.title || cleanTrackTitle(meta.title),
         fileSize: ext.fileSize ?? meta.fileSize,
         coverUrl: meta.coverUrl && !isSupabaseStorageUrl(meta.coverUrl) ? meta.coverUrl : ext.coverUrl,
       });
     } else {
-      result.push(ext);
+      result.push({ ...ext, audioUrl: normalizedExtUrl });
     }
   }
 
-  // Keep only non-Supabase-Storage extra songs (e.g. freshly saved external tracks not yet returned or distinct streams)
+  // Keep extra songs normalized via resolveAudioUrl, discarding unverified legacy Supabase orphans when listar.php is active
   for (const meta of safeMeta) {
-    const resolvedUrl = resolvePlayableAudioUrl(meta.audioUrl);
+    const hadSupabaseOrigin = /supabase\.co/i.test(meta.audioUrl || '');
+    if (externalSongs.length > 0 && hadSupabaseOrigin) {
+      continue;
+    }
+    const resolvedUrl = resolveAudioUrl(meta.audioUrl);
     if (!resolvedUrl || isSupabaseStorageUrl(resolvedUrl) || seenUrls.has(resolvedUrl)) {
       continue;
     }

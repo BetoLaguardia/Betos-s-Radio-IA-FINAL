@@ -242,18 +242,31 @@ function resolveAudioUploadResponseUrl(payload, baseUrlOverride) {
   }
   return resolvePlayableAudioUrl(rawUrl, baseUrlOverride);
 }
-function resolvePlayableAudioUrl(audioUrl, baseUrlOverride) {
-  const raw = typeof audioUrl === "string" ? audioUrl.trim() : "";
+function resolveAudioUrl(rawUrl, baseUrlOverride) {
+  const raw = typeof rawUrl === "string" ? rawUrl.trim() : "";
   if (!raw) return "";
+  const baseUrl = (baseUrlOverride ?? getAudioStorageConfig().baseUrl ?? DEFAULT_AUDIO_BASE_URL).replace(/\/+$/, "");
+  const externalPrefix = `${baseUrl}/`;
+  if (raw.startsWith(externalPrefix) || raw.startsWith("https://usafastleilao.com/radio/musicas/")) {
+    return raw;
+  }
+  if (/\/storage\/v1\/object\/public\/betos-radio-media\/tracks\//i.test(raw) || /supabase\.co/i.test(raw)) {
+    const withoutQuery = raw.split(/[?#]/)[0];
+    const filename = withoutQuery.split("/").filter(Boolean).pop() || "";
+    if (!filename) return "";
+    return `${baseUrl}/${filename}`;
+  }
   if (/^https?:\/\//i.test(raw) || raw.startsWith("blob:") || raw.startsWith("data:")) {
     return raw;
   }
   if (raw.startsWith("/uploads/")) {
     return raw;
   }
-  const baseUrl = (baseUrlOverride ?? getAudioStorageConfig().baseUrl).replace(/\/+$/, "");
   const cleanRel = raw.replace(/^\/+/, "");
   return baseUrl ? `${baseUrl}/${cleanRel}` : raw;
+}
+function resolvePlayableAudioUrl(audioUrl, baseUrlOverride) {
+  return resolveAudioUrl(audioUrl, baseUrlOverride);
 }
 function mapExternalListedTracksToSongs(payload, baseUrlOverride) {
   if (!payload || !Array.isArray(payload.tracks)) return [];
@@ -266,10 +279,10 @@ function mapExternalListedTracksToSongs(payload, baseUrlOverride) {
       continue;
     }
     const rawAudio = typeof track.audio_url === "string" && track.audio_url.trim() || (typeof track.filename === "string" && track.filename.trim() ? `${effectiveBaseUrl}/${encodeURIComponent(track.filename.trim())}` : "");
-    if (!rawAudio || isSupabaseStorageUrl(rawAudio)) {
+    if (!rawAudio) {
       continue;
     }
-    const playableUrl = resolvePlayableAudioUrl(rawAudio, effectiveBaseUrl);
+    const playableUrl = resolveAudioUrl(rawAudio, effectiveBaseUrl);
     if (!playableUrl || isSupabaseStorageUrl(playableUrl)) {
       continue;
     }
@@ -306,8 +319,9 @@ function mergeExternalTracksWithMetadata(externalSongs, metadataSongs = []) {
   const byAudioUrl = /* @__PURE__ */ new Map();
   const byMatchKey = /* @__PURE__ */ new Map();
   for (const meta of safeMeta) {
-    if (meta.audioUrl && !isSupabaseStorageUrl(meta.audioUrl)) {
-      byAudioUrl.set(meta.audioUrl, meta);
+    const normalizedMetaUrl = resolveAudioUrl(meta.audioUrl);
+    if (normalizedMetaUrl) {
+      byAudioUrl.set(normalizedMetaUrl, meta);
     }
     const key = buildTrackMatchKey(meta.title || meta.audioUrl);
     if (key && !byMatchKey.has(key)) {
@@ -317,23 +331,29 @@ function mergeExternalTracksWithMetadata(externalSongs, metadataSongs = []) {
   const seenUrls = /* @__PURE__ */ new Set();
   const result = [];
   for (const ext of externalSongs) {
-    const matchKey = buildTrackMatchKey(ext.title || ext.audioUrl);
-    const meta = byAudioUrl.get(ext.audioUrl) || (matchKey ? byMatchKey.get(matchKey) : void 0);
-    seenUrls.add(ext.audioUrl);
+    const normalizedExtUrl = resolveAudioUrl(ext.audioUrl);
+    if (!normalizedExtUrl) continue;
+    const matchKey = buildTrackMatchKey(ext.title || normalizedExtUrl);
+    const meta = byAudioUrl.get(normalizedExtUrl) || (matchKey ? byMatchKey.get(matchKey) : void 0);
+    seenUrls.add(normalizedExtUrl);
     if (meta) {
       result.push({
         ...meta,
-        audioUrl: ext.audioUrl,
+        audioUrl: normalizedExtUrl,
         title: ext.title || cleanTrackTitle(meta.title),
         fileSize: ext.fileSize ?? meta.fileSize,
         coverUrl: meta.coverUrl && !isSupabaseStorageUrl(meta.coverUrl) ? meta.coverUrl : ext.coverUrl
       });
     } else {
-      result.push(ext);
+      result.push({ ...ext, audioUrl: normalizedExtUrl });
     }
   }
   for (const meta of safeMeta) {
-    const resolvedUrl = resolvePlayableAudioUrl(meta.audioUrl);
+    const hadSupabaseOrigin = /supabase\.co/i.test(meta.audioUrl || "");
+    if (externalSongs.length > 0 && hadSupabaseOrigin) {
+      continue;
+    }
+    const resolvedUrl = resolveAudioUrl(meta.audioUrl);
     if (!resolvedUrl || isSupabaseStorageUrl(resolvedUrl) || seenUrls.has(resolvedUrl)) {
       continue;
     }

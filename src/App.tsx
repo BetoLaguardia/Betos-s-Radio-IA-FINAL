@@ -16,6 +16,7 @@ import {
   isSupabaseStorageUrl,
   mapExternalListedTracksToSongs,
   mergeExternalTracksWithMetadata,
+  resolveAudioUrl,
   resolvePlayableAudioUrl,
   type ExternalTracksListResponse,
 } from './config/audioStorage';
@@ -191,7 +192,7 @@ export default function App() {
       if (mergedSongs.length > 0 || songsRef.current.length === 0) {
         const cached = loadCachedDurations();
         const nextSongs = mergedSongs.map((song) => {
-          const playableUrl = resolvePlayableAudioUrl(song.audioUrl, baseUrl);
+          const playableUrl = resolveAudioUrl(song.audioUrl, baseUrl);
           const safeCoverUrl =
             song.coverUrl && !isSupabaseStorageUrl(song.coverUrl) ? song.coverUrl : '/logo.jpg';
           return {
@@ -368,18 +369,38 @@ export default function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, [isPlaying, currentSong?.id]);
 
+  const setAudioSourceNormalized = (
+    audio: HTMLAudioElement,
+    rawUrl?: string | null
+  ): string => {
+    const normalizedUrl = resolveAudioUrl(rawUrl);
+    if (!normalizedUrl) {
+      audio.removeAttribute('data-loaded-url');
+      audio.removeAttribute('src');
+      audio.load();
+      return '';
+    }
+    if (
+      audio.getAttribute('data-loaded-url') !== normalizedUrl ||
+      audio.getAttribute('src') !== normalizedUrl
+    ) {
+      audio.setAttribute('data-loaded-url', normalizedUrl);
+      audio.src = normalizedUrl;
+      audio.load();
+    }
+    return normalizedUrl;
+  };
+
   // Handle initial/deep-link Audio source setup without overriding synchronous click/ended playback
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
     if (currentSong?.audioUrl) {
-      const playableUrl = resolvePlayableAudioUrl(currentSong.audioUrl);
       syncMediaSessionMetadata(currentSong);
-      if (audio.getAttribute('data-loaded-url') !== playableUrl) {
-        audio.setAttribute('data-loaded-url', playableUrl);
-        audio.src = playableUrl;
-        audio.load();
+      const prevLoaded = audio.getAttribute('data-loaded-url');
+      const playableUrl = setAudioSourceNormalized(audio, currentSong.audioUrl);
+      if (playableUrl && prevLoaded !== playableUrl) {
         setCurrentTime(0);
         setDuration(resolvedDurations[playableUrl] ?? currentSong.duration ?? 0);
         if (desiredPlayingRef.current && castModeRef.current !== 'chromecast') {
@@ -392,9 +413,7 @@ export default function App() {
       isSwitchingTrackRef.current = false;
       syncMediaSessionMetadata(null);
       audio.pause();
-      audio.removeAttribute('data-loaded-url');
-      audio.removeAttribute('src');
-      audio.load();
+      setAudioSourceNormalized(audio, null);
       setCurrentTime(0);
       setDuration(0);
       setIsPlaying(false);
@@ -780,7 +799,11 @@ export default function App() {
               return;
             }
 
-            console.warn('Audio playback error:', err);
+            console.error("[Beto's Radio] Erro ao executar audio.play():", {
+              src: audio.getAttribute('src') || audio.currentSrc,
+              loadedUrl: audio.getAttribute('data-loaded-url'),
+              error: err,
+            });
             if (desiredPlayingRef.current && songsRef.current.length > 1 && consecutiveErrorsRef.current < 3) {
               consecutiveErrorsRef.current += 1;
               handleNextRef.current();
@@ -799,7 +822,7 @@ export default function App() {
     } catch (err) {
       clearPlaybackWatchdog();
       isSwitchingTrackRef.current = false;
-      console.warn('Audio play() threw synchronously:', err);
+      console.error("[Beto's Radio] Exceção síncrona em audio.play():", err);
     }
   };
 
@@ -841,12 +864,13 @@ export default function App() {
       navigator.mediaSession.playbackState = 'playing';
     }
 
-    const playableUrl = resolvePlayableAudioUrl(targetSong.audioUrl);
-    if (audio.getAttribute('data-loaded-url') !== playableUrl) {
-      audio.setAttribute('data-loaded-url', playableUrl);
-      audio.src = playableUrl;
-      audio.load();
-    } else {
+    const prevLoaded = audio.getAttribute('data-loaded-url');
+    const playableUrl = setAudioSourceNormalized(audio, targetSong.audioUrl);
+    if (!playableUrl) {
+      console.error("[Beto's Radio] URL de áudio inválida para reprodução:", targetSong.title);
+      return;
+    }
+    if (prevLoaded === playableUrl) {
       audio.currentTime = 0;
     }
 
@@ -882,12 +906,14 @@ export default function App() {
     } else {
       desiredPlayingRef.current = true;
       ensureAudioOutputSettings(audio);
-      const playableUrl = resolvePlayableAudioUrl(currentSongRef.current.audioUrl);
-      if (audio.getAttribute('data-loaded-url') !== playableUrl) {
+      const prevLoaded = audio.getAttribute('data-loaded-url');
+      const playableUrl = setAudioSourceNormalized(audio, currentSongRef.current.audioUrl);
+      if (!playableUrl) {
+        console.error("[Beto's Radio] URL de áudio inválida ao retomar:", currentSongRef.current.title);
+        return;
+      }
+      if (prevLoaded !== playableUrl) {
         isSwitchingTrackRef.current = true;
-        audio.setAttribute('data-loaded-url', playableUrl);
-        audio.src = playableUrl;
-        audio.load();
       }
       syncMediaSessionMetadata(currentSongRef.current);
       setIsPlaying(true);
@@ -1337,7 +1363,15 @@ export default function App() {
             navigator.mediaSession.playbackState = currentSongRef.current ? 'paused' : 'none';
           }
         }}
-        onError={() => {
+        onError={(e) => {
+          const audio = e.currentTarget;
+          const mediaErr = audio.error;
+          console.error("[Beto's Radio] Erro ao carregar/reproduzir arquivo de áudio:", {
+            src: audio.getAttribute('src') || audio.currentSrc,
+            loadedUrl: audio.getAttribute('data-loaded-url'),
+            code: mediaErr?.code ?? null,
+            message: mediaErr?.message || 'Arquivo inexistente ou formato inválido',
+          });
           clearPlaybackWatchdog();
           isSwitchingTrackRef.current = false;
           if (desiredPlayingRef.current && songsRef.current.length > 1 && consecutiveErrorsRef.current < 3) {

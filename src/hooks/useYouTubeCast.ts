@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Song } from '../types/song';
-import { resolvePlayableAudioUrl } from '../config/audioStorage';
+import { resolveAudioUrl } from '../config/audioStorage';
 
 export type CastConnectionMode = 'none' | 'chromecast' | 'remote' | 'airplay' | 'sink';
 
@@ -18,7 +18,7 @@ interface UseYouTubeCastOptions {
 }
 
 function toAbsoluteAudioUrl(url?: string): string {
-  const resolved = resolvePlayableAudioUrl(url);
+  const resolved = resolveAudioUrl(url);
   if (!resolved) return '';
   try {
     return new URL(resolved, window.location.origin).href;
@@ -465,7 +465,7 @@ export function useYouTubeCast({
     if (!audio) return;
     audio.disableRemotePlayback = false;
     if (!audio.currentSrc && songsRef.current.length > 0) {
-      const firstUrl = resolvePlayableAudioUrl(songsRef.current[0]?.audioUrl);
+      const firstUrl = resolveAudioUrl(songsRef.current[0]?.audioUrl);
       if (firstUrl) {
         audio.setAttribute('data-loaded-url', firstUrl);
         audio.src = firstUrl;
@@ -478,8 +478,8 @@ export function useYouTubeCast({
     const audio = audioRef.current as any;
     const active = currentSongRef.current;
     if (active?.audioUrl) {
-      const playableUrl = resolvePlayableAudioUrl(active.audioUrl);
-      if (audio && audio.getAttribute('data-loaded-url') !== playableUrl) {
+      const playableUrl = resolveAudioUrl(active.audioUrl);
+      if (playableUrl && audio && (audio.getAttribute('data-loaded-url') !== playableUrl || audio.getAttribute('src') !== playableUrl)) {
         audio.setAttribute('data-loaded-url', playableUrl);
         audio.src = playableUrl;
         audio.load();
@@ -489,8 +489,8 @@ export function useYouTubeCast({
 
     const first = songsRef.current[0];
     if (first?.audioUrl) {
-      const playableUrl = resolvePlayableAudioUrl(first.audioUrl);
-      if (audio && audio.getAttribute('data-loaded-url') !== playableUrl) {
+      const playableUrl = resolveAudioUrl(first.audioUrl);
+      if (playableUrl && audio && (audio.getAttribute('data-loaded-url') !== playableUrl || audio.getAttribute('src') !== playableUrl)) {
         audio.setAttribute('data-loaded-url', playableUrl);
         audio.src = playableUrl;
         audio.load();

@@ -7,6 +7,7 @@ import {
   mapExternalListedTracksToSongs,
   mergeExternalTracksWithMetadata,
   resolveAudioUploadResponseUrl,
+  resolveAudioUrl,
   resolvePlayableAudioUrl,
 } from './audioStorage.ts';
 
@@ -24,6 +25,25 @@ test('getAudioStorageConfig reads centralized VITE_AUDIO_* variables including V
   assert.equal(cfg.baseUrl, 'https://cdn.example.com/music');
 });
 
+test('resolveAudioUrl rewrites supabase.co and betos-radio-media tracks URLs to external musics directory and preserves external URLs', () => {
+  assert.equal(
+    resolveAudioUrl(
+      'https://rjglyhaknpzfdztooxgh.supabase.co/storage/v1/object/public/betos-radio-media/tracks/1793240965_cerne_de_terra_vermelha.mp3'
+    ),
+    'https://usafastleilao.com/radio/musicas/1793240965_cerne_de_terra_vermelha.mp3'
+  );
+
+  assert.equal(
+    resolveAudioUrl('https://xyz.supabase.co/storage/v1/object/sign/bucket/faixa-teste.mp3?token=abc123'),
+    'https://usafastleilao.com/radio/musicas/faixa-teste.mp3'
+  );
+
+  assert.equal(
+    resolveAudioUrl('https://usafastleilao.com/radio/musicas/1793240965_cerne_de_terra_vermelha.mp3'),
+    'https://usafastleilao.com/radio/musicas/1793240965_cerne_de_terra_vermelha.mp3'
+  );
+});
+
 test('cleanTrackTitle strips leading timestamp and date-hash prefixes cleanly', () => {
   assert.equal(cleanTrackTitle('1793240965 cerne de terra vermelha'), 'Cerne de terra vermelha');
   assert.equal(
@@ -37,7 +57,7 @@ test('cleanTrackTitle strips leading timestamp and date-hash prefixes cleanly', 
   assert.equal(cleanTrackTitle('Raios na Madrugada'), 'Raios na Madrugada');
 });
 
-test('mapExternalListedTracksToSongs ignores size_bytes < 1000, cleans display title, and keeps audio_url intact', () => {
+test('mapExternalListedTracksToSongs ignores size_bytes < 1000, cleans display title, and normalizes audio_url', () => {
   const songs = mapExternalListedTracksToSongs({
     success: true,
     base_url: 'https://usafastleilao.com/radio/musicas/',
@@ -55,13 +75,6 @@ test('mapExternalListedTracksToSongs ignores size_bytes < 1000, cleans display t
         artist: "Beto's Radio",
         audio_url: 'https://usafastleilao.com/radio/musicas/broken.mp3',
         size_bytes: 999,
-      },
-      {
-        filename: 'legacy.mp3',
-        title: 'Legacy Supabase Blocked',
-        artist: "Beto's Radio",
-        audio_url: 'https://abc.supabase.co/storage/v1/object/public/tracks/legacy.mp3',
-        size_bytes: 50000,
       },
       {
         filename: '1793240965_cerne_de_terra_vermelha.mp3',

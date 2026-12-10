@@ -1,3 +1,5 @@
+import { resolveAudioUrl } from '../config/audioStorage';
+
 const DURATION_CACHE_KEY = 'betos_radio_real_durations_v1';
 
 export function loadCachedDurations(): Record<string, number> {
@@ -71,7 +73,7 @@ export function probeAudioDuration(audioUrl: string, timeoutMs = 12000): Promise
     audio.addEventListener('loadedmetadata', onMeta);
     audio.addEventListener('durationchange', onMeta);
     audio.addEventListener('error', onError);
-    audio.src = audioUrl;
+    audio.src = resolveAudioUrl(audioUrl);
   });
 }
 
